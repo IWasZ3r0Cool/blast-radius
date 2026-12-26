@@ -479,8 +479,8 @@ def test_report_guidance_threshold_over_mcp(client, repo, tool, params):
 
 
 @pytest.mark.parametrize("revision", ["2024-11-05", "2026-07-28"])
-@pytest.mark.parametrize("file_path", ["src/./auth.py", r"src\auth.py"])
-def test_agent_impact_matches_cli(tmp_path, revision, file_path):
+@pytest.mark.parametrize("mcp_file_path", ["src/./auth.py", r"src\auth.py"])
+def test_agent_impact_matches_cli(tmp_path, revision, mcp_file_path):
     target = "src/auth.py"
     direct = "src/café.py"
     transitive = "src/consumer_\udc80.py"
@@ -512,7 +512,7 @@ def test_agent_impact_matches_cli(tmp_path, revision, file_path):
                 "-m",
                 "blastradius.cli",
                 "impact",
-                file_path,
+                target,
                 "--agent-format",
             ]
             if all_dependents:
@@ -526,7 +526,7 @@ def test_agent_impact_matches_cli(tmp_path, revision, file_path):
                 timeout=15,
                 check=True,
             )
-            args = {"file_path": file_path, "format": "agent"}
+            args = {"file_path": mcp_file_path, "format": "agent"}
             if all_dependents:
                 args["all_dependents"] = True
             response = client.call_tool("get_impact", args)

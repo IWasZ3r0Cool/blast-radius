@@ -241,27 +241,12 @@ def _cmd_impact(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
 
-    if getattr(args, "agent_format", False):
-        from blastradius.artifacts import Artifacts
-
-        try:
-            with Artifacts(Path.cwd()) as artifacts:
-                data, file_id = artifacts.index_for_file(args.file, str(index_path))
-        except (OSError, ValueError) as exc:
-            print(str(exc), file=sys.stderr)
-            sys.exit(1)
-
-        payload = build_agent_impact(data, file_id, all_dependents=args.all_dependents)
-        print(encode_agent_impact(payload))
-        return
-
-    data = load(index_path)
-    node_ids = {n["id"] for n in data["nodes"]}
-
     fp = args.file
     try:
+        data = load(index_path)
+        node_ids = {n["id"] for n in data["nodes"]}
         file_id = _resolve_cli_file_id(fp, node_ids)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
 
@@ -271,6 +256,11 @@ def _cmd_impact(args: argparse.Namespace) -> None:
         for nid in sorted(node_ids)[:20]:
             print(f"  {nid}", file=sys.stderr)
         sys.exit(1)
+
+    if getattr(args, "agent_format", False):
+        payload = build_agent_impact(data, file_id, all_dependents=args.all_dependents)
+        print(encode_agent_impact(payload))
+        return
 
     blast_map = compute_blast_radius(data["nodes"], data["links"])
     blast = blast_map[file_id]
