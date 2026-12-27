@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import os
-import posixpath
 from pathlib import Path
 
 from blastradius.artifacts import Artifacts, resolve_file_id
@@ -37,30 +36,39 @@ def _resolve_file(
     normalized = file.replace("\\", "/")
     path = Path(normalized)
     exact_only = path.is_absolute() or normalized.startswith(("./", "../"))
-    clean = posixpath.normpath(normalized)
-    if not exact_only and clean in paths:
-        return clean
-
-    supplied = base / path
-    lexical = Path(os.path.abspath(supplied))
+    has_parent_step = ".." in path.parts
     root = Path(os.path.abspath(repository))
-    candidate = _exact_relative_file(lexical, root, paths)
-    if candidate is not None:
-        return candidate
+    contexts = (base,) if exact_only or base == root else (root, base)
+    for context in contexts:
+        supplied = context / path
+        # A parent step must follow symlinks before choosing the directory.
+        # Other selectors can keep an exact indexed ID without a filesystem read.
+        if not has_parent_step:
+            candidate = _exact_relative_file(
+                Path(os.path.abspath(supplied)), root, paths
+            )
+            if candidate is not None:
+                return candidate
+        candidate = _canonical_file(supplied, root, paths)
+        if candidate is not None:
+            return candidate
+    if exact_only or has_parent_step:
+        return None
+    return resolve_file_id(normalized, paths, repository)
 
+
+def _canonical_file(supplied: Path, root: Path, paths: set[str]) -> str | None:
     try:
         root = root.resolve()
         # A directory alias can lead to a file symlink with its own indexed ID.
         candidate = _exact_relative_file(
             supplied.parent.resolve() / supplied.name, root, paths
         )
-        if candidate is None:
-            candidate = _exact_relative_file(supplied.resolve(), root, paths)
         if candidate is not None:
             return candidate
+        return _exact_relative_file(supplied.resolve(), root, paths)
     except (OSError, RuntimeError):
-        pass
-    return None if exact_only else resolve_file_id(clean, paths, repository)
+        return None
 
 
 def _exact_relative_file(path: Path, root: Path, paths: set[str]) -> str | None:

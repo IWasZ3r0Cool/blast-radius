@@ -48,6 +48,21 @@ class _Binding:
     value: str
     position: tuple[int, int] = (0, 0)
     imports: tuple[str, ...] = ()
+    assignment_value: SourceRange | None = None
+
+    def available_at(self, position: tuple[int, int] | None) -> bool:
+        if position is None:
+            return True
+        if self.position >= position:
+            return False
+        value = self.assignment_value
+        # Class assignments evaluate the RHS before storing the target. An
+        # annotation can sit between them in source and still see the store.
+        return value is None or not (
+            (value.start_line, value.start_column)
+            <= position
+            < (value.end_line, value.end_column)
+        )
 
 
 @dataclass(eq=False)
@@ -56,6 +71,7 @@ class _Scope:
     owner: Declaration | None = None
     header_scope: _Scope | None = None
     private_prefix: str = ""
+    type_parameters: frozenset[str] = frozenset()
     bindings: dict[str, list[_Binding]] = field(
         default_factory=lambda: defaultdict(list)
     )
@@ -140,12 +156,27 @@ class _Collect(ast.NodeVisitor):
         else:
             super().visit(node)
 
-    def _bind(self, name, node, kind="unknown", value="", imported_name=""):
+    def _bind(
+        self,
+        name,
+        node,
+        kind="unknown",
+        value="",
+        imported_name="",
+        *,
+        assignment_value=None,
+    ):
         if self.depth:
             kind = "conditional"
         imports = (imported_name,) if imported_name else ()
         self.scope.bindings[self.scope.runtime_name(name)].append(
-            _Binding(kind, value, (node.end_lineno, node.end_col_offset), imports)
+            _Binding(
+                kind,
+                value,
+                (node.end_lineno, node.end_col_offset),
+                imports,
+                assignment_value,
+            )
         )
 
     def _definition(self, node):
@@ -180,9 +211,15 @@ class _Collect(ast.NodeVisitor):
             if kind == "class"
             else scope.private_prefix,
         )
-        child.blocked.update(
+        type_parameters = frozenset(
             child.runtime_name(param.name) for param in getattr(node, "type_params", ())
         )
+        if child.is_class and type_parameters:
+            # Methods skip class locals but can still close over its type
+            # parameters. Keep that scope in the enclosing lookup chain.
+            child.parent = _Scope(child.parent, type_parameters=type_parameters)
+        else:
+            child.blocked.update(type_parameters)
         self.module.scopes[node] = child
         if isinstance(node, _FUNCTIONS):
             for arg in _parameters(node.args):
@@ -232,6 +269,32 @@ class _Collect(ast.NodeVisitor):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             self._bind(node.id, node)
 
+    def _assignment(self, node):
+        if not self.scope.is_class or node.value is None:
+            self.generic_visit(node)
+            return
+        value_range = _range(node.value)
+        targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+        for target in targets:
+            self._assignment_target(target, value_range)
+        self.visit(node.value)
+        if isinstance(node, ast.AnnAssign):
+            self.visit(node.annotation)
+
+    def _assignment_target(self, target, value_range):
+        if isinstance(target, ast.Name):
+            self._bind(target.id, target, assignment_value=value_range)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                self._assignment_target(item, value_range)
+        elif isinstance(target, ast.Starred):
+            self._assignment_target(target.value, value_range)
+        else:
+            self.visit(target)
+
+    visit_Assign = _assignment
+    visit_AnnAssign = _assignment
+
     def visit_Attribute(self, node):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             self.module.attribute_writes.append((self.scope, node))
@@ -247,8 +310,14 @@ class _Collect(ast.NodeVisitor):
 
     def visit_ExceptHandler(self, node):
         if node.name:
-            self._bind(node.name, node)
+            # The exception type is evaluated before the alias is assigned.
+            self._bind(node.name, node.type, "conditional")
         self.generic_visit(node)
+
+    def visit_TypeAlias(self, node):
+        self.visit(node.name)
+        if not node.type_params:
+            self.visit(node.value)
 
     def visit_MatchAs(self, node):
         if node.name:
@@ -296,12 +365,20 @@ class _Resolution:
     method: str = ""
     loaded_modules: tuple[str, ...] = ()
 
+    @property
+    def classmethod_receiver(self) -> bool:
+        return self.kind == "class_receiver" or (
+            self.kind == "inferred" and self.method == "classmethod_dispatch"
+        )
+
 
 def _unknown(reason):
     return _Resolution("unknown", method=reason)
 
 
 def _local_binding(scope: _Scope, name: str, before=None) -> _Binding | None:
+    if name in scope.type_parameters:
+        return _Binding("unsupported_type_parameter_scope", "")
     if (
         scope.wildcard
         or name in scope.blocked
@@ -314,7 +391,7 @@ def _local_binding(scope: _Scope, name: str, before=None) -> _Binding | None:
         return None
     binding = bindings[0]
     if len(bindings) > 1:
-        if before is not None and all(item.position >= before for item in bindings):
+        if not any(item.available_at(before) for item in bindings):
             return _Binding("binding_before_declaration", "")
         if binding.kind != "module" or any(
             other.kind != "module" or other.value != binding.value
@@ -324,14 +401,12 @@ def _local_binding(scope: _Scope, name: str, before=None) -> _Binding | None:
         # Repeated dotted imports extend one binding. A later import in this
         # scope does not establish its submodule before it runs.
         imports = tuple(
-            item.imports[0]
-            for item in bindings
-            if before is None or item.position < before
+            item.imports[0] for item in bindings if item.available_at(before)
         )
         if imports:
             return _Binding("module", binding.value, imports=imports)
         return _Binding("binding_before_declaration", "")
-    if before is not None and binding.position >= before:
+    if not binding.available_at(before):
         return _Binding("binding_before_declaration", "")
     return binding
 
@@ -351,7 +426,7 @@ def _lexical_binding(
                     scope = scope.parent
                 continue
             return (scope, binding) if scope.parent is not None else None
-        if not scope.is_class:
+        if not (scope.is_class or scope.type_parameters):
             position = None
         scope = scope.parent
     return None
@@ -563,13 +638,12 @@ class _Resolve:
                 receiver.value, name, loaded=receiver.loaded_modules
             )
         if (
-            receiver.kind in {"symbol", "instance", "class_receiver"}
-            and receiver.value in self.classes
-        ):
+            receiver.kind in {"symbol", "instance"} or receiver.classmethod_receiver
+        ) and receiver.value in self.classes:
             cls = self.classes[receiver.value]
             binding = _local_binding(cls, name)
             if binding is not None and binding.kind == "symbol":
-                if receiver.kind == "class_receiver":
+                if receiver.classmethod_receiver:
                     return _Resolution(
                         "inferred", binding.value, "classmethod_dispatch"
                     )
@@ -589,9 +663,8 @@ class _Resolve:
                 receiver = self.expression(scope, attribute.value)
                 name = scope.runtime_name(attribute.attr)
                 if (
-                    receiver.kind in {"symbol", "class_receiver"}
-                    and receiver.value in self.classes
-                ):
+                    receiver.kind == "symbol" or receiver.classmethod_receiver
+                ) and receiver.value in self.classes:
                     blocked.append((self.classes[receiver.value], name))
                 elif receiver.kind == "module":
                     target = self._import_target(receiver.value)
@@ -639,9 +712,7 @@ class _Evidence(ast.NodeVisitor):
         child = self.module.scopes[node]
         owner, self.owner = self.owner, child.owner
         if getattr(node, "type_params", ()):
-            self._site(
-                node, "reference", "unresolved", "unsupported_type_parameter_scope"
-            )
+            self._unsupported_type_parameters(node)
         for expr, is_annotation in _definition_expressions(node):
             self.in_annotation = is_annotation
             self.visit(expr)
@@ -654,6 +725,15 @@ class _Evidence(ast.NodeVisitor):
     visit_FunctionDef = _definition
     visit_AsyncFunctionDef = _definition
     visit_ClassDef = _definition
+
+    def _unsupported_type_parameters(self, node):
+        self._site(node, "reference", "unresolved", "unsupported_type_parameter_scope")
+
+    def visit_TypeAlias(self, node):
+        if node.type_params:
+            self._unsupported_type_parameters(node)
+        else:
+            self.generic_visit(node)
 
     def visit_Call(self, node):
         if self.in_annotation:

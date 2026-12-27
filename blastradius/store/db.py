@@ -26,7 +26,7 @@ from blastradius.symbol_graph import Declaration, Site, SourceRange, SymbolGraph
 SCHEMA_VERSION = "5"
 FULL_INDEX_SNAPSHOT_VERSION = "5"
 SYMBOL_GRAPH_GENERATION_KEY = "symbol_graph_generation"
-SYMBOL_GRAPH_REVISION = "4"
+SYMBOL_GRAPH_REVISION = "6"
 
 
 @dataclass(frozen=True)

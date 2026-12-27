@@ -851,11 +851,14 @@ or the returned `target.id`. `--file` narrows the lookup within the selected
 repository. `--db` selects the SQLite artifact and corresponds to MCP `db_path`.
 Without it, the CLI uses the working directory’s default index, falling back to
 discovery from the file’s directory when no default exists. MCP uses its server
-repository context. A bare file path checks the repository root first, then the
-working directory, then tries a unique suffix match. Absolute paths and paths
-starting with `./` or `../` require an exact match. An exact indexed symlink keeps
-its own file ID. An unindexed alias can match an indexed target inside the
-selected repository. By default the query searches every reachable indexed dependent.
+repository context. A bare file path checks the repository root, including
+symlink aliases, before checking the working directory. If neither matches, it
+tries a unique suffix match. Absolute paths and paths
+starting with `./` or containing a `..` component require an exact match.
+For `..`, directory symlinks are resolved before parent traversal. An exact
+indexed symlink keeps its own file ID. An unindexed alias can match an indexed
+target inside the selected repository. By default the query searches every
+reachable indexed dependent.
 `--max-depth` or MCP `max_depth` sets a positive hop limit.
 
 **Version 1 JSON.** `status` is `ok`, `ambiguous`, `not_found`, or `unavailable`.
@@ -901,8 +904,11 @@ calls blocked by an unparsed or unreadable import with `unparsed_import`.
 It also includes unresolved calls through instance
 receivers, `getattr`, mutable or conditional bindings, uncertain imports, and
 unsupported expression scopes such as comprehensions. Re-exports and wildcard
-imports are outside the supported resolution subset. Static evidence shows a
-source dependency. Runtime execution and dead-code status require other evidence.
+imports are outside the supported resolution subset. Generic type aliases are
+reported as `unsupported_type_parameter_scope`, as are calls through generic
+class type parameters. Forward annotation resolution is deferred. Static evidence
+shows a source dependency. Runtime execution and dead-code status require other
+evidence.
 
 The [acceptance fixtures](tests/test_symbol_impact.py) measured **1.000 precision
 and 1.000 recall across 11 labeled resolved sites** for the supported subset.

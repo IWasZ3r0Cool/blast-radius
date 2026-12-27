@@ -429,6 +429,103 @@ def test_class_header_fallback_distinguishes_globals_from_closures():
     ] == ["api.py::outer.Closure.method"]
 
 
+def test_exception_alias_shadows_the_module_binding_only_after_its_type():
+    graph = analyze(
+        {
+            "api.py": (
+                "class CallableError(Exception):\n"
+                "    def __call__(self): pass\n"
+                "def target(): return CallableError\n"
+                "class Container:\n"
+                "    try:\n"
+                "        raise CallableError()\n"
+                "    except target() as target:\n"
+                "        result = target()\n"
+            ),
+        }
+    )
+    calls = {site.range.start_line: site for site in graph.sites if site.kind == "call"}
+    assert calls[7].target == "api.py::target"
+    assert calls[7].resolution == "resolved"
+    assert calls[8].resolution == "unresolved"
+    assert calls[8].method == "conditional"
+    assert calls[8].target is None
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "target = target()",
+        "target: target = target()",
+        "alias = target = target()",
+        "target, *rest = target()",
+    ],
+)
+def test_class_assignment_reads_its_value_before_binding_targets(assignment):
+    graph = analyze(
+        {
+            "api.py": (
+                "def target(): pass\n"
+                "class Container:\n"
+                f"    {assignment}\n"
+                "    result = target()\n"
+            )
+        }
+    )
+    assert [
+        (site.range.start_line, site.kind, site.resolution, site.target)
+        for site in graph.sites
+    ] == [
+        (3, "call", "resolved", "api.py::target"),
+        (4, "call", "unresolved", None),
+    ]
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="Generic class syntax requires 3.12"
+)
+def test_generic_class_type_parameters_shadow_globals_in_method_bodies():
+    graph = analyze(
+        {
+            "api.py": (
+                "def T(): pass\n"
+                "def helper(): pass\n"
+                "class Box[T]:\n"
+                "    T = 1\n"
+                "    def get(self): return T\n"
+                "    class Nested:\n"
+                "        def get(self): return T()\n"
+                "    def known(self): return helper()\n"
+                "def outside(): return T()\n"
+            ),
+        }
+    )
+    assert [site.source for site in graph.sites if site.target == "api.py::T"] == [
+        "api.py::outside"
+    ]
+    calls = {site.source: site for site in graph.sites if site.kind == "call"}
+    assert calls["api.py::Box.Nested.get"].resolution == "unresolved"
+    assert calls["api.py::Box.Nested.get"].target is None
+    assert calls["api.py::Box.known"].target == "api.py::helper"
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="Generic type aliases require 3.12"
+)
+def test_generic_type_alias_reports_unsupported_parameter_scope():
+    graph = analyze(
+        {
+            "api.py": ("def T(): pass\nclass Container:\n    type Alias[T] = T\n"),
+        }
+    )
+    assert query_symbol_graph(graph, "api.py::T")["blast_score"] == 0
+    assert [
+        (site.source, site.resolution, site.method, site.target) for site in graph.sites
+    ] == [
+        ("api.py::Container", "unresolved", "unsupported_type_parameter_scope", None),
+    ]
+
+
 def test_private_class_members_use_the_lexical_class_runtime_name():
     graph = analyze(
         {
@@ -515,6 +612,37 @@ def test_classmethod_writes_invalidate_members_but_instance_writes_do_not(mutati
         regular["target_uncertainty"]["items"][0]["source"]
         == "api.py::Validator.replace"
     )
+
+
+def test_nested_classmethod_writes_invalidate_members_without_resolving_reads():
+    graph = analyze(
+        {
+            "api.py": (
+                "def replacement(): pass\n"
+                "class Outer:\n"
+                "    class Nested:\n"
+                "        class Inner:\n"
+                "            @staticmethod\n"
+                "            def target(): pass\n"
+                "            @staticmethod\n"
+                "            def sibling(): pass\n"
+                "    @classmethod\n"
+                "    def patch(cls):\n"
+                "        cls.Nested.Inner.target = staticmethod(replacement)\n"
+                "        cls.Nested.Inner.sibling()\n"
+                "Outer.patch()\n"
+                "def caller():\n"
+                "    Outer.Nested.Inner.target()\n"
+                "    Outer.Nested.Inner.sibling()\n"
+            ),
+        }
+    )
+    assert query_symbol_graph(graph, "Outer.Nested.Inner.target")["blast_score"] == 0
+    sibling = query_symbol_graph(graph, "Outer.Nested.Inner.sibling")
+    assert sibling["blast_score"] == 1
+    assert [site["source"] for site in sibling["target_uncertainty"]["items"]] == [
+        "api.py::Outer.patch",
+    ]
 
 
 @pytest.mark.parametrize("mutation", ["src.ns.child = replacement", "del src.ns.child"])
@@ -857,11 +985,16 @@ def test_exact_indexed_symlinks_and_canonical_fallback(tmp_path):
     target.write_text("def validate(): pass\n", encoding="utf-8")
     outside = tmp_path / "outside.py"
     outside.write_text("def validate(): pass\n", encoding="utf-8")
+    (tmp_path / target.name).write_text("def validate(): pass\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
     alias = repo / "indexed_alias.py"
     directory_alias = tmp_path / "repo_alias"
+    outside_dir_alias = repo / "outside_dir_alias"
     try:
         alias.symlink_to(target.name)
         directory_alias.symlink_to(repo, target_is_directory=True)
+        outside_dir_alias.symlink_to(outside_dir, target_is_directory=True)
     except OSError as exc:
         pytest.skip(f"Symlinks unavailable: {exc}")
     build(str(repo))
@@ -877,11 +1010,13 @@ def test_exact_indexed_symlinks_and_canonical_fallback(tmp_path):
         ):
             result = indexed_symbol_impact(artifacts, "validate", file_path=selector)
             assert result["target"]["id"] == f"{file}::validate"
-        result = indexed_symbol_impact(
-            artifacts, "validate", file_path="./outside_alias.py"
-        )
-        assert result["reason"] == "file_not_indexed"
-        assert "file_fallback" not in result
+        for selector in (
+            "./outside_alias.py",
+            str(outside_dir_alias / ".." / target.name),
+        ):
+            result = indexed_symbol_impact(artifacts, "validate", file_path=selector)
+            assert result["reason"] == "file_not_indexed"
+            assert "file_fallback" not in result
         alias.unlink()
         alias.symlink_to(outside)
         result = indexed_symbol_impact(
@@ -890,12 +1025,74 @@ def test_exact_indexed_symlinks_and_canonical_fallback(tmp_path):
         assert result["target"]["id"] == "indexed_alias.py::validate"
 
 
+def test_bare_symbol_file_symlinks_prefer_selected_repository(tmp_path):
+    repo = tmp_path / "repo"
+    work = repo / "work"
+    for name in ("actual/auth.py", "work/alias/auth.py"):
+        file = repo / name
+        file.parent.mkdir(parents=True)
+        file.write_text("def validate(): pass\n", encoding="utf-8")
+    try:
+        (repo / "actual/indexed.py").symlink_to("auth.py")
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable: {exc}")
+    build(str(repo))
+    (repo / "alias").symlink_to("actual", target_is_directory=True)
+    (repo / "unindexed.py").symlink_to("actual/auth.py")
+
+    for base, database in ((work, None), (tmp_path, db_path_for(repo))):
+        with Artifacts(base) as artifacts:
+            for selector, target in (
+                ("alias/auth.py", "actual/auth.py"),
+                ("unindexed.py", "actual/auth.py"),
+                ("actual/indexed.py", "actual/indexed.py"),
+                ("alias/indexed.py", "actual/indexed.py"),
+            ):
+                result = indexed_symbol_impact(
+                    artifacts, "validate", file_path=selector, db_path=database
+                )
+                assert result["target"]["id"] == f"{target}::validate"
+
+    with Artifacts(work) as artifacts:
+        result = indexed_symbol_impact(
+            artifacts, "validate", file_path="./alias/auth.py"
+        )
+        assert result["target"]["id"] == "work/alias/auth.py::validate"
+
+
+def test_symbol_file_traversal_resolves_directory_symlinks_first(tmp_path):
+    (tmp_path / "nested/deep").mkdir(parents=True)
+    for name in ("auth.py", "alias.py", "only_at_root.py", "nested/auth.py"):
+        (tmp_path / name).write_text("def validate(): pass\n", encoding="utf-8")
+    try:
+        (tmp_path / "link").symlink_to("nested/deep", target_is_directory=True)
+        (tmp_path / "nested/alias.py").symlink_to("auth.py")
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable: {exc}")
+    build(str(tmp_path))
+
+    with Artifacts(tmp_path) as artifacts:
+        for selector, file in (
+            ("./link/../auth.py", "nested/auth.py"),
+            ("link/../auth.py", "nested/auth.py"),
+            (str(tmp_path / "link/../auth.py"), "nested/auth.py"),
+            ("./link/../alias.py", "nested/alias.py"),
+            ("./nested/../auth.py", "auth.py"),
+        ):
+            result = indexed_symbol_impact(artifacts, "validate", file_path=selector)
+            assert result["target"]["id"] == f"{file}::validate"
+        result = indexed_symbol_impact(
+            artifacts, "validate", file_path="link/../only_at_root.py"
+        )
+        assert result["reason"] == "file_not_indexed"
+
+
 def test_older_symbol_graph_requires_reanalysis(tmp_path):
     (tmp_path / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
     build(str(tmp_path))
     with closing(sqlite3.connect(db_path_for(tmp_path))) as connection, connection:
         connection.execute(
-            "UPDATE index_meta SET value = '3' WHERE key = 'symbol_graph_revision'"
+            "UPDATE index_meta SET value = '5' WHERE key = 'symbol_graph_revision'"
         )
 
     with Artifacts(tmp_path) as artifacts:
