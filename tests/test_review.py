@@ -60,6 +60,7 @@ def repo(tmp_path: Path) -> Path:
     _git(tmp_path, "config", "user.email", "test@example.com")
     _git(tmp_path, "config", "commit.gpgsign", "false")
     _git(tmp_path, "config", "tag.gpgsign", "false")
+    _git(tmp_path, "config", "core.autocrlf", "false")
     (tmp_path / ".gitignore").write_text(".blastradius/\nblastradius.json\n")
     return tmp_path
 
@@ -83,16 +84,22 @@ def test_review_matches_golden_from_nested_directory(repo: Path) -> None:
     assert destination.read_bytes() == expected
 
 
-def test_symbol_review_distinguishes_staged_deletion_and_disk_restoration(repo: Path) -> None:
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_symbol_review_distinguishes_staged_deletion_and_disk_restoration(
+    repo: Path, newline: bytes
+) -> None:
     path = repo / "subject.py"
-    original = "def calculate():\n    return 1\n"
-    path.write_text(original)
+    original = b"def calculate():\n    return 1\n"
+    path.write_bytes(original)
     (repo / "consumer.py").write_text(
         "from subject import calculate\n\ndef run():\n    return calculate()\n"
     )
     base = _commit(repo, "base")
+    if newline == b"\r\n":
+        _git(repo, "config", "core.autocrlf", "true")
     _git(repo, "rm", "subject.py")
-    path.write_text(original)
+    restored_bytes = original.replace(b"\n", newline)
+    path.write_bytes(restored_bytes)
 
     staged = _cli(repo, "review", "--staged").stdout.decode()
     assert f"- Base: `HEAD` → `{base}`" in staged
@@ -106,7 +113,7 @@ def test_symbol_review_distinguishes_staged_deletion_and_disk_restoration(repo: 
     assert "## Test recommendations (0)" in restored
     assert "Observed test coverage: unknown" in restored
 
-    path.write_text(original.replace("return 1", "return 2"))
+    path.write_bytes(restored_bytes.replace(b"return 1", b"return 2"))
     edited = _cli(repo, "review", "--worktree").stdout.decode()
     assert "## Changed symbols (1)" in edited
     assert "modified `subject.py::calculate`" in edited
@@ -219,6 +226,195 @@ def test_worktree_review_uses_disk_for_head_and_index_paths(repo: Path) -> None:
     assert staged["inputs"]["head"]["kind"] == "index"
     assert worktree["inputs"]["head"]["kind"] == "worktree"
     assert worktree["inputs"]["head"]["fingerprint"] != staged["inputs"]["head"]["fingerprint"]
+
+
+@pytest.mark.parametrize("prefix", [b"", b"r", b"f", b"rf"])
+def test_diff_review_maps_whitespace_inside_multiline_strings(repo: Path, prefix: bytes) -> None:
+    path = repo / "subject.py"
+    first = b"first {1}" if b"f" in prefix else b"first"
+    before = b'def message():\n    return ' + prefix + b'"""' + first + b'\n  \nlast"""\n'
+    path.write_bytes(before)
+    (repo / "consumer.py").write_bytes(b"from subject import message\n\ndef run():\n    return message()\n")
+    _commit(repo, "before")
+    path.write_bytes(before.replace(b"\n  \n", b"\n    \n"))
+
+    facts = collect_review_facts(repo, mode="worktree")
+    assert [(item["status"], item["head"]["id"]) for item in facts["changed_symbols"]] == [
+        ("modified", "subject.py::message")
+    ]
+    caller, = facts["affected_callers"]
+    assert caller["id"] == "consumer.py::run"
+    assert {(item["side"], tuple(item["path"])) for item in caller["evidence"]} == {
+        ("base", ("consumer.py::run", "subject.py::message")),
+        ("head", ("consumer.py::run", "subject.py::message")),
+    }
+
+
+@pytest.mark.parametrize("before", [
+    b"class Service:\n    def a(self):\n        return 1\n  \n    def b(self):\n        return 2\n",
+    b'def message():\n    return (\n        "first"\n  \n        "last"\n    )\n',
+    b'def message():\n    return f"""{(1\n  \n+ 2)}"""\n',
+])
+def test_diff_review_keeps_layout_whitespace_at_file_level(repo: Path, before: bytes) -> None:
+    path = repo / "subject.py"
+    path.write_bytes(before)
+    _commit(repo, "before")
+    path.write_bytes(before.replace(b"\n  \n", b"\n    \n"))
+
+    facts = collect_review_facts(repo, mode="worktree")
+    assert facts["changed_symbols"] == []
+    assert [(item["side"], item["file"], item["reasons"]) for item in facts["file_fallbacks"]] == [
+        ("base", "subject.py", ["unmapped_hunk"]),
+        ("head", "subject.py", ["unmapped_hunk"]),
+    ]
+
+
+@pytest.mark.parametrize("sparse_index", ["--sparse-index", "--no-sparse-index"])
+def test_worktree_review_keeps_sparse_callers(repo: Path, sparse_index: str) -> None:
+    app = repo / "app"
+    app.mkdir()
+    (app / "__init__.py").write_bytes(b"")
+    subject = app / "subject.py"
+    subject.write_bytes(b"def calculate():\n    return 1\n")
+    checks = repo / "tests"
+    checks.mkdir()
+    test = checks / "test_subject.py"
+    test.write_bytes(b"from app.subject import calculate\n\ndef test_calculate():\n    assert calculate()\n")
+    _commit(repo, "before")
+    _git(repo, "sparse-checkout", "set", "--cone", sparse_index, "app")
+    _git(repo, "config", "core.autocrlf", "true")
+    subject.write_bytes(b"def calculate():\r\n    return 1\r\n")
+    assert not test.exists()
+    index_before = (repo / ".git" / "index").read_bytes()
+
+    assert collect_review_facts(repo, mode="worktree")["changed_files"] == []
+    subject.write_bytes(b"def calculate():\r\n    return 2\r\n")
+    facts = collect_review_facts(repo, mode="worktree")
+    assert [item["head_path"] for item in facts["changed_files"]] == ["app/subject.py"]
+    assert [(item["status"], item["head"]["id"]) for item in facts["changed_symbols"]] == [
+        ("modified", "app/subject.py::calculate")
+    ]
+    caller, = facts["affected_callers"]
+    assert caller["id"] == "tests/test_subject.py::test_calculate"
+    assert {item["side"] for item in caller["evidence"]} == {"base", "head"}
+    candidate, = facts["test_candidates"]
+    assert candidate["file"] == "tests/test_subject.py"
+    assert any(item["kind"] == "static" and item["side"] == "head" for item in candidate["evidence"])
+    assert not test.exists()
+    assert (repo / ".git" / "index").read_bytes() == index_before
+
+    subject.unlink()
+    removed, = collect_review_facts(repo, mode="worktree")["changed_files"]
+    assert (removed["status"], removed["base_path"], removed["head_path"]) == (
+        "removed", "app/subject.py", None,
+    )
+
+
+def test_worktree_review_uses_sparse_index_edits_until_a_file_is_present(repo: Path) -> None:
+    (repo / "app").mkdir()
+    (repo / "app" / "present.py").write_bytes(b"value = 1\n")
+    outside = repo / "outside"
+    outside.mkdir()
+    path = outside / "feature.py"
+    original = b"def feature():\n    return 1\n"
+    path.write_bytes(original)
+    _commit(repo, "before")
+    _git(repo, "sparse-checkout", "set", "--cone", "app")
+
+    outside.mkdir(exist_ok=True)
+    path.write_bytes(original.replace(b"return 1", b"return 2"))
+    _git(repo, "add", "--sparse", "outside/feature.py")
+    path.unlink()
+    _git(repo, "update-index", "--skip-worktree", "outside/feature.py")
+    assert _git(repo, "ls-files", "-t", "outside/feature.py") == "S outside/feature.py"
+
+    staged = collect_review_facts(repo, mode="staged")
+    worktree = collect_review_facts(repo, mode="worktree")
+    assert worktree["changed_files"] == staged["changed_files"]
+    symbol, = worktree["changed_symbols"]
+    assert symbol["status"] == "modified"
+    assert symbol["head"]["id"] == "outside/feature.py::feature"
+
+    path.write_bytes(original)
+    assert collect_review_facts(repo, mode="worktree")["changed_files"] == []
+    path.unlink()
+    _git(repo, "rm", "-f", "--sparse", "outside/feature.py")
+    removed, = collect_review_facts(repo, mode="worktree")["changed_symbols"]
+    assert removed["status"] == "removed"
+    assert removed["base"]["id"] == "outside/feature.py::feature"
+
+
+@pytest.mark.parametrize("autocrlf,attributes", [
+    ("true", b""),
+    ("input", b""),
+    ("false", b"*.py eol=crlf\n"),
+    ("false", b"*.py text=auto eol=crlf\n"),
+    ("false", b"*.py crlf=input\n"),
+])
+def test_worktree_review_honors_git_eol_policy(repo: Path, autocrlf: str, attributes: bytes) -> None:
+    path = repo / "subject.py"
+    original = b"def calculate():\n    return 1\n\ndef sibling():\n    return 2\n"
+    path.write_bytes(original)
+    (repo / ".gitattributes").write_bytes(attributes)
+    _commit(repo, "before")
+    _git(repo, "config", "core.autocrlf", autocrlf)
+    checkout = original.replace(b"\n", b"\r\n")
+    path.write_bytes(checkout)
+    assert _git(repo, "diff", "HEAD", "--name-only") == ""
+
+    clean = collect_review_facts(repo, mode="worktree")
+    for field in ("changed_files", "changed_symbols", "file_fallbacks", "test_candidates"):
+        assert clean[field] == []
+
+    edited = checkout.replace(b"return 1", b"return 3")
+    path.write_bytes(edited)
+    assert _git(repo, "diff", "HEAD", "--name-only") == "subject.py"
+    index_before = (repo / ".git" / "index").read_bytes()
+    facts = collect_review_facts(repo, mode="worktree")
+    change, = facts["changed_files"]
+    assert change["hunks"] == ((2, 1, 2, 1),)
+    symbol, = facts["changed_symbols"]
+    assert symbol["head"]["id"] == "subject.py::calculate"
+    assert facts["file_fallbacks"] == []
+    assert path.read_bytes() == edited
+    assert (repo / ".git" / "index").read_bytes() == index_before
+
+
+def test_worktree_review_preserves_git_binary_and_legacy_crlf(repo: Path) -> None:
+    attrs = repo / ".gitattributes"
+    attrs.write_bytes(b"legacy.dat -text\nraw.dat -text eol=crlf\nbinary.dat text=auto\n")
+    (repo / "legacy.dat").write_bytes(b"first\r\nlast\r\n")
+    (repo / "raw.dat").write_bytes(b"retained\n")
+    (repo / "binary.dat").write_bytes(b"\0retained\n")
+    _commit(repo, "legacy bytes")
+    attrs.write_bytes(attrs.read_bytes().replace(b"legacy.dat -text", b"legacy.dat text=auto"))
+    _commit(repo, "enable automatic text classification")
+    _git(repo, "config", "core.autocrlf", "true")
+    assert collect_review_facts(repo, mode="worktree")["changed_files"] == []
+
+    (repo / "raw.dat").write_bytes(b"retained\r\n")
+    (repo / "binary.dat").write_bytes(b"\0retained\r\n")
+    (repo / "legacy.dat").write_bytes(b"changed\r\nlast\r\n")
+    expected = _git(repo, "diff", "HEAD", "--name-only").splitlines()
+    assert expected == ["binary.dat", "legacy.dat", "raw.dat"]
+    facts = collect_review_facts(repo, mode="worktree")
+    changes = {item["head_path"]: item for item in facts["changed_files"]}
+    assert sorted(changes) == expected
+    assert changes["binary.dat"]["reason"] == "binary_file"
+    assert changes["legacy.dat"]["hunks"] == ((1, 1, 1, 1),)
+
+
+def test_worktree_review_reads_eol_metadata_without_running_clean_filters(repo: Path) -> None:
+    (repo / ".gitattributes").write_bytes(b"subject.py text filter=blocked\n")
+    path = repo / "subject.py"
+    source = b"def calculate():\n    return 1\n"
+    path.write_bytes(source)
+    _commit(repo, "before")
+    _git(repo, "config", "filter.blocked.clean", "false")
+    _git(repo, "config", "filter.blocked.required", "true")
+    path.write_bytes(source.replace(b"\n", b"\r\n"))
+
+    assert collect_review_facts(repo, mode="worktree")["changed_files"] == []
 
 
 def test_diff_review_reports_file_fallback_and_preserves_mixed_hunks(repo: Path) -> None:

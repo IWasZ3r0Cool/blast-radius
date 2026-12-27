@@ -593,8 +593,10 @@ blastradius review --base main --head HEAD --out review.md
 ```
 
 - `--worktree` compares `HEAD` with the files on disk for paths in `HEAD` or the
-  Git index. Stage a brand-new file to include it. If you restore a staged
-  deletion on disk, this mode sees the restoration.
+  Git index. It follows Git's built-in text and line-ending rules and uses the
+  index copy for paths omitted by sparse checkout. The fingerprint identifies
+  these effective comparison inputs. Stage a brand-new file to include it. If
+  you restore a staged deletion on disk, this mode sees the restoration.
 - `--staged` compares `HEAD` with the Git index. A deletion stays visible here
   until you stage the restoration.
 - `--base BASE --head HEAD` compares the two resolved commits. Pass both revisions.

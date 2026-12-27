@@ -9,7 +9,7 @@ import os
 import re
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,7 +22,7 @@ from blastradius.temporal.history import (
 )
 
 REGULAR_MODES = {"100644", "100755"}
-_HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+_HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,13 @@ class FileEntry:
     @property
     def regular(self) -> bool:
         return self.mode in REGULAR_MODES and self.data is not None
+
+
+@dataclass(frozen=True)
+class _IndexEntry:
+    mode: str
+    oid: str
+    skip_worktree: bool
 
 
 @dataclass(frozen=True)
@@ -49,7 +56,7 @@ class FileChange:
 def _git(root: Path, *args: str, diff: bool = False) -> bytes:
     # GIT_DIFF_OPTS overrides the command line's context setting.
     result = subprocess.run(
-        ["git", *args], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        ["git", *args], cwd=root, stdin=subprocess.DEVNULL, check=False, capture_output=True, timeout=60,
         env={**os.environ, "GIT_DIFF_OPTS": "--unified=0"} if diff else None,
     )
     if result.returncode != 0 and not (diff and result.returncode == 1):
@@ -96,57 +103,123 @@ def _valid_path(path: str) -> bool:
     )
 
 
-def _disk_entry(root: Path, path: str, gitlink: str | None, *, filemode: bool) -> FileEntry | None:
+def _disk_entry(
+    root: Path, path: str, gitlink: str | None, *, filemode: bool
+) -> tuple[FileEntry | None, bool]:
+    """Return the disk entry and whether the path was absent."""
     if not _valid_path(path):
-        return FileEntry("unknown", None, "unsupported_path")
+        return FileEntry("unknown", None, "unsupported_path"), False
     local = root / path
     try:
         # A tracked directory can be replaced by a symlink. Never follow it
         # while reading the recorded descendants.
         if local.parent.resolve() != local.parent:
-            return None
+            return None, False
         mode = local.lstat().st_mode
         if stat.S_ISREG(mode):
             executable = filemode and bool(mode & stat.S_IXUSR)
-            return FileEntry("100755" if executable else "100644", local.read_bytes())
+            return FileEntry("100755" if executable else "100644", local.read_bytes()), False
         if stat.S_ISLNK(mode):
-            return FileEntry("120000", os.fsencode(os.readlink(local)))
+            return FileEntry("120000", os.fsencode(os.readlink(local))), False
         if stat.S_ISDIR(mode):
             if gitlink is None:
-                return None
+                return None, False
             oid = git_resolve(local, "HEAD") if (local / ".git").exists() else None
-            return FileEntry("160000", (oid or gitlink).encode("ascii"))
-        return FileEntry("unknown", None, "unsupported_file_type")
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+            return FileEntry("160000", (oid or gitlink).encode("ascii")), False
+        return FileEntry("unknown", None, "unsupported_file_type"), False
+    except FileNotFoundError:
+        return None, True
+    except NotADirectoryError:
+        return None, False
     except (OSError, RuntimeError):
-        return FileEntry("unknown", None, "unreadable")
+        return FileEntry("unknown", None, "unreadable"), False
 
 
-def _worktree(root: Path, tree: dict[str, tuple[str, str]]) -> dict[str, FileEntry]:
-    entries = _git(root, "ls-files", "--cached", "--stage", "--full-name", "-z")
-    index = {}
+def _normalize_worktree_eol(
+    root: Path, entries: dict[str, FileEntry], candidates: set[str], overlay_commit: str | None,
+) -> None:
+    if not candidates:
+        return
+    config = subprocess.run(
+        ["git", "config", "--type=bool-or-str", "--get", "core.autocrlf"],
+        cwd=root, stdin=subprocess.DEVNULL, check=False, capture_output=True, timeout=10,
+    )
+    auto_default = config.stdout.strip() in {b"true", b"input"}
+    # --eol gives Git's effective text attribute and its binary classification
+    # without running filters. The HEAD overlay includes paths restored on disk
+    # after their removal from the index.
+    overlay = [f"--with-tree={overlay_commit}"] if overlay_commit else []
+    records = _git(root, "ls-files", "--cached", "--eol", "-z", *overlay)
+    for record in records.split(b"\0"):
+        if not record:
+            continue
+        header, path_bytes = record.split(b"\t", 1)
+        path = os.fsdecode(path_bytes)
+        if path not in candidates:
+            continue
+        index_eol, worktree_eol, attrs = header.split(maxsplit=2)
+        action = attrs.removeprefix(b"attr/").rstrip().split(b" ", 1)[0]
+        automatic = action == b"text=auto" or (not action and auto_default)
+        # Under automatic conversion Git preserves CRLF already in the index.
+        if action == b"text" or (
+            automatic and worktree_eol in {b"w/crlf", b"w/mixed"}
+            and index_eol not in {b"i/crlf", b"i/mixed"}
+        ):
+            entry = entries[path]
+            assert entry.data is not None
+            entries[path] = replace(entry, data=entry.data.replace(b"\r\n", b"\n"))
+
+
+def _worktree(
+    root: Path, base_commit: str, tree: dict[str, tuple[str, str]], base_entries: dict[str, FileEntry]
+) -> dict[str, FileEntry]:
+    entries = _git(root, "ls-files", "-t", "--cached", "--stage", "--full-name", "-z")
+    index: dict[str, _IndexEntry] = {}
     for entry in entries.split(b"\0"):
         if entry:
             header, path_bytes = entry.split(b"\t", 1)
-            mode, oid, stage = header.decode("ascii").split()
+            tag, mode, oid, stage = header.decode("ascii").split()
             path = os.fsdecode(path_bytes)
             if stage == "0" or path not in index:
-                index[path] = mode, oid
+                index[path] = _IndexEntry(mode, oid, stage == "0" and tag == "S")
 
     config = subprocess.run(
         ["git", "config", "--bool", "--get", "core.filemode"],
-        cwd=root, capture_output=True, timeout=10,
+        cwd=root, check=False, capture_output=True, timeout=10,
     )
     filemode = config.stdout.strip() != b"false"
     captured = {}
+    sparse = {}
+    eol_candidates = set()
     for path in sorted(tree.keys() | index.keys()):
-        mode, oid = index.get(path, tree.get(path, ("", "")))
-        entry = _disk_entry(root, path, oid if mode == "160000" else None, filemode=filemode)
+        indexed = index.get(path)
+        mode, oid = (indexed.mode, indexed.oid) if indexed else tree[path]
+        entry, absent = _disk_entry(root, path, oid if mode == "160000" else None, filemode=filemode)
         if entry is not None:
             if not filemode and entry.regular and mode in REGULAR_MODES:
                 entry = FileEntry(mode, entry.data)
             captured[path] = entry
+            # For a HEAD-only path, an exact on-disk restoration is unchanged
+            # even if automatic conversion would alter its old blob's bytes.
+            if (
+                entry.regular and entry.data is not None and b"\r\n" in entry.data
+                and (indexed or entry.data != base_entries[path].data)
+            ):
+                eol_candidates.add(path)
+        elif absent and indexed and indexed.skip_worktree:
+            sparse[path] = mode, oid
+
+    overlay_commit = base_commit if eol_candidates - index.keys() else None
+    _normalize_worktree_eol(root, captured, eol_candidates, overlay_commit)
+    blobs = _git_cat_file_batch(root, sorted({
+        oid for path, (mode, oid) in sparse.items()
+        if mode != "160000" and tree.get(path) != (mode, oid)
+    }))
+    for path, (mode, oid) in sparse.items():
+        if tree.get(path) == (mode, oid):
+            captured[path] = base_entries[path]
+        else:
+            captured[path] = FileEntry(mode, oid.encode("ascii") if mode == "160000" else blobs[oid])
     return captured
 
 
@@ -199,7 +272,7 @@ def capture_comparison(
         }
 
     before = capture(base_tree)
-    after = _worktree(root, base_tree) if mode == "worktree" else capture(head_tree)
+    after = _worktree(root, base_commit, base_tree, before) if mode == "worktree" else capture(head_tree)
     if mode != "revisions":
         head_input["fingerprint"] = _fingerprint(after)
     inputs = {

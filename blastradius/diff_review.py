@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import ast
+import tokenize
 from collections import defaultdict
 from dataclasses import asdict
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from tokenize import detect_encoding
 
 from blastradius.impact import compute_blast_radius
 from blastradius.import_graph import ImportGraph, Snapshot
@@ -37,7 +37,7 @@ _SIDES = ("base", "head")
 
 def _import_lines(data: bytes, file: str) -> set[int]:
     tree = ast.parse(data, filename=file)
-    encoding, _ = detect_encoding(BytesIO(data).readline)
+    encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
     # AST columns count UTF-8 bytes regardless of the original file encoding.
     lines = data.decode(encoding).encode("utf-8").split(b"\n")
     imports = set()
@@ -51,9 +51,52 @@ def _import_lines(data: bytes, file: str) -> set[int]:
     return imports
 
 
+def _legacy_fstring_lines(text: str, start: int, candidates: set[int]) -> set[int]:
+    # Python 3.10 and 3.11 tokenize the entire f-string as STRING. Adding a
+    # space to literal text changes the AST, while spacing inside an expression
+    # is ignored. Let Python parse the token without evaluating it.
+    original = ast.dump(ast.parse(text, mode="eval"))
+    lines = text.split("\n")
+    literal_lines = set()
+    for line in candidates:
+        index = line - start
+        actual = lines[index]
+        lines[index] = " " + actual
+        try:
+            if ast.dump(ast.parse("\n".join(lines), mode="eval")) != original:
+                literal_lines.add(line)
+        except SyntaxError:
+            pass
+        finally:
+            lines[index] = actual
+    return literal_lines
+
+
+def _multiline_string_lines(data: bytes, blank_edits: set[int]) -> set[int]:
+    if not blank_edits:
+        return set()
+    literal_lines = set()
+    try:
+        for token in tokenize.tokenize(BytesIO(data).readline):
+            start, end = token.start[0], token.end[0]
+            if start == end or tokenize.tok_name[token.type] not in {"STRING", "FSTRING_MIDDLE"}:
+                continue
+            candidates = {line for line in blank_edits if start <= line <= end}
+            if (
+                candidates and token.type == tokenize.STRING
+                and token.string[:2].lower().startswith(("f", "rf"))
+            ):
+                candidates = _legacy_fstring_lines(token.string, start, candidates)
+            literal_lines.update(candidates)
+    except (SyntaxError, tokenize.TokenError):
+        # Unclassified whitespace still appears in the file-level fallback.
+        pass
+    return literal_lines
+
+
 def _map_hunks(
     change: FileChange, offset: int, declarations: list[Declaration], lines: list[bytes],
-    imports: set[int],
+    imports: set[int], literal_lines: set[int],
 ) -> tuple[set[str], set[str]]:
     touched = set()
     reasons = set()
@@ -69,7 +112,7 @@ def _map_hunks(
         for line in range(start, start + count):
             if line in imports:
                 reasons.add("import_only")
-            elif line in owners and lines[line - 1].strip():
+            elif line in owners and (lines[line - 1].strip() or line in literal_lines):
                 touched.add(owners[line])
             else:
                 reasons.add("unmapped_hunk")
@@ -96,7 +139,14 @@ def _map_side(
     if change.hunks and b"\r" in normalized:
         return set(), reasons | {"unsupported_line_endings"}, lines
     imports = _import_lines(data, file) if change.hunks else set()
-    touched, unmapped = _map_hunks(change, offset, declarations, lines, imports)
+    blank_edits = {
+        line
+        for start, count in (hunk[offset:offset + 2] for hunk in change.hunks)
+        for line in range(start, start + count)
+        if not lines[line - 1].strip()
+    }
+    literal_lines = _multiline_string_lines(normalized, blank_edits)
+    touched, unmapped = _map_hunks(change, offset, declarations, lines, imports, literal_lines)
     return touched, reasons | unmapped, lines
 
 
