@@ -195,7 +195,7 @@ def test_revision_review_maps_exact_symbols_and_pairs_git_file_renames(
     nested.mkdir()
     result = _cli(nested, "review", "--base", "baseline", "--head", "HEAD", "--out", "report.md")
     assert result.stdout == b""
-    report = (nested / "report.md").read_text()
+    report = (nested / "report.md").read_text(encoding="utf-8")
     assert f"- Comparison: `HEAD` → `{head}`" in report
     assert "## Changed symbols (9)" in report
     assert "workspace_only" not in report
@@ -380,7 +380,15 @@ def test_worktree_review_honors_git_eol_policy(repo: Path, autocrlf: str, attrib
     assert (repo / ".git" / "index").read_bytes() == index_before
 
 
-def test_worktree_review_preserves_git_binary_and_legacy_crlf(repo: Path) -> None:
+def test_worktree_review_preserves_git_binary_and_legacy_crlf(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    global_config = repo / ".git" / "test-global-config"
+    global_config.write_bytes(b"[core]\n\tautocrlf = true\n")
+    global_attrs = repo / ".git" / "test-global-attributes"
+    global_attrs.write_bytes(b"*.dat text\n")
+    _git(repo, "config", "--file", str(global_config), "core.attributesFile", str(global_attrs))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
     attrs = repo / ".gitattributes"
     attrs.write_bytes(b"legacy.dat -text\nraw.dat -text eol=crlf\nbinary.dat text=auto\n")
     (repo / "legacy.dat").write_bytes(b"first\r\nlast\r\n")

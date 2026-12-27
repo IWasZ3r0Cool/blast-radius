@@ -57,7 +57,7 @@ def _git(root: Path, *args: str, diff: bool = False) -> bytes:
     # GIT_DIFF_OPTS overrides the command line's context setting.
     result = subprocess.run(
         ["git", *args], cwd=root, stdin=subprocess.DEVNULL, check=False, capture_output=True, timeout=60,
-        env={**os.environ, "GIT_DIFF_OPTS": "--unified=0"} if diff else None,
+        env={**os.environ, "GIT_DIFF_OPTS": "--unified=0", "GIT_ATTR_NOSYSTEM": "1"} if diff else None,
     )
     if result.returncode != 0 and not (diff and result.returncode == 1):
         detail = result.stderr.decode("utf-8", errors="replace").strip()
@@ -304,8 +304,11 @@ def _text_changes(before: dict[str, bytes], after: dict[str, bytes]) -> list[Fil
                 file.parent.mkdir(parents=True, exist_ok=True)
                 with file.open("xb") as output:
                     output.write(data)
+        # EOL rules were already applied during capture. Compare the projected
+        # bytes without inheriting machine-wide text conversion rules.
         output = _git(
-            root, "diff", "--no-index", "--no-ext-diff",
+            root, "-c", "core.autocrlf=false", "-c", f"core.attributesFile={os.devnull}",
+            "diff", "--no-index", "--no-ext-diff",
             "--no-textconv", "--no-color", "--no-relative", "--no-indent-heuristic",
             "--diff-algorithm=myers", "--find-renames", "--raw", "-z", "--patch",
             "--unified=0", "--inter-hunk-context=0", "--", "base", "head", diff=True,
