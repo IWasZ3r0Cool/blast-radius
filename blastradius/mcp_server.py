@@ -32,6 +32,7 @@ from blastradius.reporter import (
     encode_agent_impact,
     format_markdown,
 )
+from blastradius.symbol_impact import indexed_symbol_impact
 from blastradius.symbols import SYMBOL_INDEX_FILENAME
 from blastradius.temporal.changes import filter_changed_since
 
@@ -85,6 +86,25 @@ TOOLS = [
             },
             "required": ["file_path"],
             "dependentRequired": {"all_dependents": ["format"]},
+        },
+    },
+    {
+        "name": "get_symbol_impact",
+        "description": (
+            "Return compact versioned JSON for an indexed Python symbol. "
+            "Includes resolved dependents, evidence, and analysis coverage. "
+            "Provide a file path to disambiguate symbols with the same name."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "minLength": 1},
+                "file_path": {"type": "string", "minLength": 1},
+                "db_path": {"type": "string", "minLength": 1},
+                "max_depth": {"type": "integer", "minimum": 1},
+            },
+            "required": ["symbol"],
+            "additionalProperties": False,
         },
     },
     {
@@ -316,6 +336,16 @@ def _call_get_impact(params: dict, artifacts: Artifacts) -> dict:
         file_id, blast, total, guidance_threshold=params.get("guidance_threshold", 10)
     )
     return {"file": file_id, "report": report, "blast_score": blast["blast_score"]}
+
+
+def _call_get_symbol_impact(params: dict, artifacts: Artifacts) -> dict:
+    return indexed_symbol_impact(
+        artifacts,
+        params["symbol"],
+        file_path=params.get("file_path"),
+        db_path=params.get("db_path"),
+        max_depth=params.get("max_depth"),
+    )
 
 
 def _call_get_dependencies(params: dict, artifacts: Artifacts) -> dict:
@@ -585,6 +615,7 @@ def _call_changed_since(params: dict, artifacts: Artifacts) -> dict:
 _HANDLERS = {
     "analyze_repo": _call_analyze_repo,
     "get_impact": _call_get_impact,
+    "get_symbol_impact": _call_get_symbol_impact,
     "get_dependencies": _call_get_dependencies,
     "get_high_blast_files": _call_get_high_blast_files,
     "lookup_symbol": _call_lookup_symbol,
@@ -662,7 +693,7 @@ async def _serve(base: Path, discover: bool) -> None:
             result = await anyio.to_thread.run_sync(
                 execute, handler, params.arguments or {}, limiter=limiter
             )
-            agent_format = (
+            agent_format = params.name == "get_symbol_impact" or (
                 params.name == "get_impact"
                 and (params.arguments or {}).get("format") == "agent"
             )

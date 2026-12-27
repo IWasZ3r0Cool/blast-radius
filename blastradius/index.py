@@ -20,10 +20,12 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from blastradius.analyze import analyze
 from blastradius.impact import compute_blast_radius, enrich_links, enrich_nodes
 from blastradius.store import Store
+from blastradius.store.db import SYMBOL_GRAPH_GENERATION_KEY
 from blastradius.temporal.history import materialize_commit
 
 INDEX_FILENAME = "blastradius.json"
@@ -300,6 +302,7 @@ def build(repo_path: str, output: Path | None = None) -> dict:
         and head_commit == _git_head(root)
     )
     changed_paths: set | None = None
+    symbol_generation = uuid4().hex
 
     with closing(Store(db_path)) as store:
         store.set_meta("repo_root", str(root))
@@ -314,6 +317,7 @@ def build(repo_path: str, output: Path | None = None) -> dict:
         elif last_commit is None:
             print("Incremental: first index — full scan", file=sys.stderr)
 
+        store.set_meta(SYMBOL_GRAPH_GENERATION_KEY, symbol_generation)
         store.sync(
             data,
             commit=head_commit,
@@ -338,7 +342,17 @@ def build(repo_path: str, output: Path | None = None) -> dict:
             symbol_data = build_symbol_index(str(root))
             store.sync_symbols(symbol_data, commit=head_commit)
         except Exception as exc:  # noqa: BLE001
+            store._conn.rollback()
             print(f"Warning: symbol sync failed: {exc}", file=sys.stderr)
+
+        try:
+            from blastradius.import_graph.snapshot import Snapshot
+            from blastradius.python_symbols import analyze_python_symbols
+
+            graph = analyze_python_symbols(Snapshot.directory(root))
+            store.publish_symbol_graph(symbol_generation, graph)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: Python symbol graph sync failed: {exc}", file=sys.stderr)
 
         # Embed new symbols if an embedding endpoint is configured
         _embed_new_symbols(store)

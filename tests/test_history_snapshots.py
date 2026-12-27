@@ -432,7 +432,7 @@ def test_version_three_migration_does_not_infer_snapshots(tmp_path, monkeypatch)
         lambda *args, **kwargs: connect(*args, factory=NoFTS, **kwargs),
     )
     with closing(Store(path)) as store:
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == store_db.SCHEMA_VERSION
         assert store.as_of_impact("a.py", {"old"}, commit_hash="old") is None
         assert store.as_of_impact("a.py", {"old"}) is not None
 

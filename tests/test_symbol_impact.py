@@ -1,0 +1,464 @@
+# Authored by Christopher Wilson.
+# Licensed under the Apache License, Version 2.0
+"""Acceptance and regression cases for the Python symbol impact graph."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+
+from blastradius.artifacts import Artifacts
+from blastradius.cli import main
+from blastradius.import_graph.snapshot import Snapshot
+from blastradius.index import build, db_path_for
+from blastradius.python_symbols import analyze_python_symbols
+from blastradius.reporter import encode_agent_impact
+from blastradius.store import SCHEMA_VERSION, Store
+from blastradius.store.db import SYMBOL_GRAPH_GENERATION_KEY
+from blastradius.symbol_graph import query_symbol_graph
+from blastradius.symbol_impact import indexed_symbol_impact
+
+
+def analyze(files):
+    contents = {path: source.encode("utf-8") for path, source in files.items()}
+    return analyze_python_symbols(Snapshot(contents, contents.__getitem__))
+
+
+def test_hand_labeled_site_precision_and_recall():
+    graph = analyze(
+        {
+            "pkg/__init__.py": "",
+            "pkg/auth.py": (
+                "def validate_token(token):\n"
+                "    return bool(token)\n\n"
+                "class Primary:\n"
+                "    def validate_token(self, token):\n"
+                "        return validate_token(token)\n\n"
+                "    def delegated(self, token):\n"
+                "        return self.validate_token(token)\n\n"
+                "class Backup:\n"
+                "    def validate_token(self, token):\n"
+                "        return False\n"
+            ),
+            "pkg/consumer.py": (
+                "from .auth import validate_token as check\n"
+                "from .auth import Primary as Validator\n"
+                "import pkg.auth as auth\n"
+                "import pkg.auth\n\n"
+                "def use(token, instance):\n"
+                "    check(token)\n"
+                "    check(token)\n"
+                "    auth.validate_token(token)\n"
+                "    pkg.auth.validate_token(token)\n"
+                "    callback = check\n"
+                "    Validator.validate_token(instance, token)\n\n"
+                "def shadow(check, instance, token):\n"
+                "    check(token)\n"
+                "    'validate_token'\n"
+                "    # validate_token\n"
+                "    instance.validate_token(token)\n"
+                "    local = Validator()\n"
+                "    local.validate_token(token)\n"
+                "    getattr(instance, 'validate_token')(token)\n\n"
+                "register(check)\n"
+                "def handler(token, instance):\n"
+                "    use(token, instance)\n"
+            ),
+        }
+    )
+    target = "pkg/auth.py::validate_token"
+    primary = "pkg/auth.py::Primary"
+    method = "pkg/auth.py::Primary.validate_token"
+    user = "pkg/consumer.py::use"
+    auth = "pkg/auth.py"
+    consumer = "pkg/consumer.py"
+    expected = {
+        (auth, 6, method, target, "call"),
+        (consumer, 7, user, target, "call"),
+        (consumer, 8, user, target, "call"),
+        (consumer, 9, user, target, "call"),
+        (consumer, 10, user, target, "call"),
+        (consumer, 11, user, target, "reference"),
+        (consumer, 12, user, method, "call"),
+        (consumer, 12, user, primary, "reference"),
+        (consumer, 19, f"{consumer}::shadow", primary, "call"),
+        (consumer, 23, None, target, "reference"),
+        (consumer, 25, f"{consumer}::handler", user, "call"),
+    }
+    actual = {
+        (site.file, site.range.start_line, site.source, site.target, site.kind)
+        for site in graph.sites
+        if site.resolution == "resolved"
+    }
+    true_positive = len(expected & actual)
+    print(
+        f"Labeled site precision: {true_positive / len(actual):.3f}, "
+        f"recall: {true_positive / len(expected):.3f} "
+        f"({true_positive} true positives, {len(actual - expected)} false positives, "
+        f"{len(expected - actual)} false negatives)"
+    )
+    assert actual == expected
+    assert not any(
+        site.file == consumer and site.range.start_line in (16, 17)
+        for site in graph.sites
+    )
+    assert any(
+        site.resolution == "inferred"
+        and site.target == method
+        and site.method == "instance_dispatch"
+        for site in graph.sites
+    )
+    gaps = {
+        (site.range.start_line, site.method)
+        for site in graph.sites
+        if site.file == consumer and site.resolution == "unresolved"
+    }
+    assert {
+        (15, "unsupported_binding"),
+        (18, "dynamic_receiver"),
+        (20, "dynamic_receiver"),
+        (21, "dynamic_attribute_lookup"),
+        (21, "dynamic_callable"),
+    } <= gaps
+    result = query_symbol_graph(graph, target)
+    assert result["direct"]["total"] == 2
+    assert result["transitive"]["total"] == 1
+    assert result["blast_score"] == 2.5
+    assert result["module_evidence"]["total"] == 1
+    evidence = next(
+        item["evidence"] for item in result["direct"]["items"] if item["id"] == user
+    )
+    assert (evidence["total"], evidence["omitted"]) == (5, 2)
+
+
+def test_ambiguity_disambiguation_and_source_ranges():
+    graph = analyze(
+        {
+            "a.py": "class Validator:\n    def check(self):\n        pass\n",
+            "z.py": "class Validator:\n    def check(self):\n        pass\n",
+        }
+    )
+    for name in ("check", "Validator.check"):
+        result = query_symbol_graph(graph, name)
+        assert result["status"] == "ambiguous"
+        assert [
+            (item["file"], item["range"]["start_line"], item["range"]["end_line"])
+            for item in result["candidates"]["items"]
+        ] == [("a.py", 2, 3), ("z.py", 2, 3)]
+    selected = query_symbol_graph(graph, "Validator.check", file="z.py")
+    assert selected["target"]["id"] == "z.py::Validator.check"
+    assert selected["blast_score"] == 0
+    assert query_symbol_graph(graph, selected["target"]["id"]) == selected
+
+
+def test_conservative_bindings_skip_reassignment_and_uncertain_imports():
+    graph = analyze(
+        {
+            "auth.py": "def validate():\n    pass\n",
+            "src/auth.py": "def validate():\n    pass\n",
+            "other.py": (
+                "from auth import validate\n"
+                "def conditional(token):\n"
+                "    if token:\n"
+                "        from auth import validate\n"
+                "    validate()\n"
+                "def rebound():\n"
+                "    validate()\n"
+                "    validate = None\n"
+                "def ambiguous():\n"
+                "    validate()\n"
+            ),
+        }
+    )
+    assert not any(site.resolution == "resolved" for site in graph.sites)
+    assert {site.method for site in graph.sites} == {
+        "conditional",
+        "binding_before_declaration",
+        "ambiguous_module",
+    }
+
+
+def test_source_snapshot_isolation_and_coverage(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "auth.py").write_text("def different(): pass\n", encoding="utf-8")
+    before = analyze(
+        {
+            "auth.py": "\ndef validate():\n    pass\n",
+            "caller.py": "from auth import validate\n\ndef caller(): validate()\n",
+            "broken.py": "def :\n",
+            "main.rs": "fn validate() {}\n",
+        }
+    )
+    after = analyze(
+        {
+            "auth.py": "def replacement(): pass\n",
+            "caller.py": "from auth import validate\n\ndef caller(): validate()\n",
+        }
+    )
+    result = query_symbol_graph(before, "validate")
+    assert result["target"]["range"]["start_line"] == 2
+    assert result["direct"]["total"] == 1
+    assert result["coverage"]["unparsed_files"]["items"] == [
+        {"file": "broken.py", "reason": "parse_error"}
+    ]
+    assert "main.rs" not in before.files
+    assert query_symbol_graph(after, "validate")["status"] == "not_found"
+    assert before.snapshot_id != after.snapshot_id
+    assert not (tmp_path / ".blastradius").exists()
+
+
+def test_shortest_paths_are_deterministic_and_cycles_are_excluded():
+    graph = analyze(
+        {
+            "a.py": (
+                "def target(): target(); end()\n"
+                "def first(): target()\n"
+                "def second(): target(); first()\n"
+                "def end(): second(); first()\n"
+            )
+        }
+    )
+    result = query_symbol_graph(graph, "target")
+    assert [item["name"] for item in result["direct"]["items"]] == ["first", "second"]
+    assert result["transitive"]["total"] == 1
+    assert result["transitive"]["items"][0]["path"] == [
+        "a.py::target",
+        "a.py::first",
+        "a.py::end",
+    ]
+    assert result["blast_score"] == 2.5
+    assert result["traversal"]["complete"]
+    assert (
+        query_symbol_graph(
+            replace(
+                graph, sites=graph.sites[::-1], declarations=graph.declarations[::-1]
+            ),
+            "target",
+        )
+        == result
+    )
+
+    limited = query_symbol_graph(graph, "target", max_depth=1)
+    assert limited["direct"]["total"] == 2
+    assert limited["transitive"]["total"] == limited["transitive"]["omitted"] == 0
+    assert limited["blast_score"] == 2
+    assert limited["traversal"]["transitive_total_is_lower_bound"]
+    assert limited["traversal"]["score_is_lower_bound"]
+    cycle = analyze({"a.py": "def target(): follower()\ndef follower(): target()\n"})
+    assert query_symbol_graph(cycle, "target", max_depth=1)["traversal"]["complete"]
+
+
+def test_high_fan_out_output_size():
+    source = "def target(): pass\n" + "".join(
+        f"def caller_{i:03}(): target(); target(); target(); target()\n"
+        f"def user_{i:03}(): caller_{i:03}()\n"
+        for i in range(100)
+    )
+    result = query_symbol_graph(analyze({"wide.py": source}), "target")
+    for group in ("direct", "transitive"):
+        assert result[group]["total"] == 100
+        assert result[group]["omitted"] == 80
+        assert len(result[group]["items"]) == 20
+    assert result["direct"]["items"][0]["evidence"]["omitted"] == 1
+    assert result["blast_score"] == 150
+    assert result["traversal"]["complete"]
+    size = len(encode_agent_impact(result).encode("utf-8"))
+    print(f"High fan-out fixture (100 direct and 100 transitive): {size} JSON bytes")
+
+
+def test_path_clipping_preserves_distance_and_completion():
+    source = "def target(): pass\ndef hop_01(): target()\n" + "".join(
+        f"def hop_{step:02}(): hop_{step - 1:02}()\n" for step in range(2, 22)
+    )
+    graph = analyze({"deep.py": source})
+    result = query_symbol_graph(graph, "target")
+    last = result["transitive"]["items"][-1]
+    assert last["hop_count"] == 21
+    assert last["omitted_hops"] == 1
+    assert last["path_segments"][0][0] == "deep.py::target"
+    assert last["path_segments"][-1][-1] == "deep.py::hop_21"
+    assert "path" not in last
+    assert result["traversal"]["complete"]
+    assert result["transitive"]["omitted"] == 0
+
+
+def test_migrate_v4_without_fabricating_symbol_results(tmp_path):
+    (tmp_path / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
+    (tmp_path / "caller.py").write_text(
+        "from auth import validate\n\ndef use(): validate()\n", encoding="utf-8"
+    )
+    export = build(str(tmp_path))
+    db = db_path_for(tmp_path)
+    with closing(Store(db)) as store:
+        legacy = store.exported_symbols_for_file("auth.py")
+        for table in (
+            "symbol_graph_sites",
+            "symbol_graph_declarations",
+            "symbol_graph_files",
+        ):
+            store._conn.execute(f"DROP TABLE {table}")
+        store._conn.execute("DELETE FROM index_meta WHERE key GLOB 'symbol_graph_*'")
+        store.set_meta("schema_version", "4")
+        store._conn.commit()
+
+    for _ in range(2):
+        with Artifacts(tmp_path) as artifacts:
+            store = artifacts.database()
+            assert store.get_meta("schema_version") == SCHEMA_VERSION == "5"
+            assert store.exported_symbols_for_file("auth.py") == legacy
+            result = indexed_symbol_impact(artifacts, "validate", file_path="auth.py")
+            assert result["reason"] == "symbol_graph_not_ready"
+            assert "blast_score" not in result
+            assert result["file_fallback"]["kind"] == "file_impact"
+            assert result["file_fallback"]["result"]["blast_score"] == 1
+
+    assert build(str(tmp_path)) == export
+    with Artifacts(tmp_path) as artifacts:
+        result = indexed_symbol_impact(artifacts, "validate", file_path="auth.py")
+    assert result["status"] == "ok"
+    assert result["direct"]["total"] == 1
+    assert "file_fallback" not in result
+
+
+def test_symbol_publish_is_atomic_and_rejects_superseded_builds(tmp_path):
+    path = tmp_path / "index.db"
+    graph = analyze({"auth.py": "def validate(): validate()\n"})
+    with closing(Store(path)) as store:
+        store.set_meta(SYMBOL_GRAPH_GENERATION_KEY, "current")
+        store._conn.commit()
+        assert not store.publish_symbol_graph("old", graph)
+        assert store.publish_symbol_graph("current", graph)
+        invalid_site = replace(graph.sites[0], target="not indexed")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.publish_symbol_graph("current", replace(graph, sites=(invalid_site,)))
+        assert store.read_symbol_graph() == graph
+        store.set_meta(SYMBOL_GRAPH_GENERATION_KEY, "new")
+        store._conn.commit()
+        assert store.read_symbol_graph() is None
+        assert not store.publish_symbol_graph("current", graph)
+
+
+def test_reanalysis_replaces_symbol_data_even_when_file_edges_are_unchanged(tmp_path):
+    auth = tmp_path / "auth.py"
+    caller = tmp_path / "caller.py"
+    auth.write_text("def old(): pass\ndef new(): pass\n", encoding="utf-8")
+    caller.write_text("import auth\n\ndef use(): auth.old()\n", encoding="utf-8")
+    old_export = build(str(tmp_path))
+    caller.write_text("import auth\n\ndef use(): auth.new()\n", encoding="utf-8")
+    with Artifacts(tmp_path) as artifacts:
+        indexed = indexed_symbol_impact(artifacts, "old")
+        assert indexed["index_scope"]["worktree_freshness"] == "unchecked"
+        assert indexed["direct"]["total"] == 1
+    auth.write_text("def new(): pass\n", encoding="utf-8")
+    new_export = build(str(tmp_path))
+    assert new_export["links"] == old_export["links"]
+    with Artifacts(tmp_path) as artifacts:
+        updated = indexed_symbol_impact(artifacts, "new")
+        assert (
+            updated["index_scope"]["snapshot_id"]
+            != indexed["index_scope"]["snapshot_id"]
+        )
+        assert updated["direct"]["total"] == 1
+        assert indexed_symbol_impact(artifacts, "old")["status"] == "not_found"
+
+
+def test_cli_explicit_and_parent_directory_database_selection(
+    tmp_path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/auth.py").write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(repo))
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    for flags in ([], ["--db", str(db_path_for(repo))]):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "blastradius",
+                "symbol-impact",
+                "validate",
+                "--file",
+                "repo/src/auth.py",
+                *flags,
+            ],
+        )
+        main()
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert json.loads(captured.out)["target"]["id"] == "src/auth.py::validate"
+
+
+def test_file_export_fallback_without_a_database(tmp_path):
+    (tmp_path / "blastradius.json").write_text(
+        '{"nodes":[{"id":"auth.py"}],"links":[]}', encoding="utf-8"
+    )
+    with Artifacts(tmp_path) as artifacts:
+        result = indexed_symbol_impact(artifacts, "validate", file_path="auth.py")
+        assert result["status"] == "unavailable"
+        assert result["file_fallback"]["result"]["target"] == {"id": "auth.py"}
+        missing = indexed_symbol_impact(
+            artifacts, "validate", file_path="auth.py", db_path="elsewhere.db"
+        )
+        assert "file_fallback" not in missing
+
+
+def test_failed_refresh_keeps_the_file_fallback(tmp_path, monkeypatch):
+    from blastradius import python_symbols
+
+    (tmp_path / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(tmp_path))
+
+    def unavailable(snapshot):
+        raise OSError("source reader interrupted")
+
+    monkeypatch.setattr(python_symbols, "analyze_python_symbols", unavailable)
+    build(str(tmp_path))
+    with Artifacts(tmp_path) as artifacts:
+        result = indexed_symbol_impact(artifacts, "validate", file_path="auth.py")
+    assert result["status"] == "unavailable"
+    assert result["reason"] == "symbol_graph_not_ready"
+    assert result["file_fallback"]["result"]["target"] == {"id": "auth.py"}
+    assert "blast_score" not in result
+
+
+def test_unsupported_languages_can_use_available_file_impact(tmp_path):
+    (tmp_path / "lib.rs").write_text("pub fn validate() {}\n", encoding="utf-8")
+    (tmp_path / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(tmp_path))
+    with Artifacts(tmp_path) as artifacts:
+        report = indexed_symbol_impact(artifacts, "validate", file_path="lib.rs")
+    assert report["status"] == "unavailable"
+    assert report["reason"] == "unsupported_language"
+    assert report["supported_languages"] == ["python"]
+    assert report["file_fallback"]["result"]["target"] == {"id": "lib.rs"}
+
+
+def test_rebound_class_attribute_and_dynamic_expression_scopes_are_gaps():
+    graph = analyze(
+        {
+            "auth.py": (
+                "def validate(): pass\n"
+                "class Validator:\n"
+                "    def check(self): pass\n"
+                "Validator.check = validate\n"
+                "def wrapper(client):\n"
+                "    Validator.check(client)\n"
+                "    return [validate() for item in client]\n"
+            ),
+            "other.py": ("from auth import *\ndef wrapper():\n    return validate()\n"),
+        }
+    )
+    for target in ("auth.py::validate", "auth.py::Validator.check"):
+        assert query_symbol_graph(graph, target)["blast_score"] == 0
+    assert {site.method for site in graph.sites if site.resolution == "unresolved"} == {
+        "class_member_not_resolved",
+        "unsupported_expression_scope",
+        "dynamic_binding",
+    }
