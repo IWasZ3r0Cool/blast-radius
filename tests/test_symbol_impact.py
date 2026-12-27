@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -978,6 +980,21 @@ def test_cli_symbol_file_exact_paths_before_suffixes(tmp_path, monkeypatch, caps
             indexed_symbol_impact(artifacts, "validate", file_path="login.py")
 
 
+@pytest.fixture(params=[False, True], ids=["native", "normalize-first"])
+def symlink_path_resolution(request, monkeypatch):
+    if request.param:
+        resolve = Path.resolve
+
+        def resolve_normalized(path, *, strict=False):
+            # Windows can collapse parent steps before looking up any symlinks.
+            if ".." in path.parts:
+                path = Path(os.path.normpath(path))
+            return resolve(path, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve_normalized)
+
+
+@pytest.mark.usefixtures("symlink_path_resolution")
 def test_exact_indexed_symlinks_and_canonical_fallback(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1060,6 +1077,7 @@ def test_bare_symbol_file_symlinks_prefer_selected_repository(tmp_path):
         assert result["target"]["id"] == "work/alias/auth.py::validate"
 
 
+@pytest.mark.usefixtures("symlink_path_resolution")
 def test_symbol_file_traversal_resolves_directory_symlinks_first(tmp_path):
     (tmp_path / "nested/deep").mkdir(parents=True)
     for name in ("auth.py", "alias.py", "only_at_root.py", "nested/auth.py"):
@@ -1077,6 +1095,7 @@ def test_symbol_file_traversal_resolves_directory_symlinks_first(tmp_path):
             ("link/../auth.py", "nested/auth.py"),
             (str(tmp_path / "link/../auth.py"), "nested/auth.py"),
             ("./link/../alias.py", "nested/alias.py"),
+            ("./link/../../auth.py", "auth.py"),
             ("./nested/../auth.py", "auth.py"),
         ):
             result = indexed_symbol_impact(artifacts, "validate", file_path=selector)

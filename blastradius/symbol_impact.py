@@ -61,14 +61,28 @@ def _canonical_file(supplied: Path, root: Path, paths: set[str]) -> str | None:
     try:
         root = root.resolve()
         # A directory alias can lead to a file symlink with its own indexed ID.
-        candidate = _exact_relative_file(
-            supplied.parent.resolve() / supplied.name, root, paths
-        )
+        supplied = _resolve_directory(supplied.parent) / supplied.name
+        candidate = _exact_relative_file(supplied, root, paths)
         if candidate is not None:
             return candidate
         return _exact_relative_file(supplied.resolve(), root, paths)
     except (OSError, RuntimeError):
         return None
+
+
+def _resolve_directory(directory: Path) -> Path:
+    if ".." not in directory.parts:
+        return directory.resolve()
+
+    # Windows can normalize '..' before following directory symlinks. Resolve
+    # each prefix before taking its parent to keep traversal order explicit.
+    prefix = Path(directory.anchor)
+    for part in directory.parts[1:]:
+        if part == "..":
+            prefix = prefix.resolve().parent
+        else:
+            prefix /= part
+    return prefix.resolve()
 
 
 def _exact_relative_file(path: Path, root: Path, paths: set[str]) -> str | None:
