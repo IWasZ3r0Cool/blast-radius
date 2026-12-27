@@ -24,6 +24,7 @@ from blastradius.symbol_graph import Declaration, Site, SourceRange, SymbolGraph
 SCHEMA_VERSION = "5"
 FULL_INDEX_SNAPSHOT_VERSION = "5"
 SYMBOL_GRAPH_GENERATION_KEY = "symbol_graph_generation"
+SYMBOL_GRAPH_REVISION = "2"
 
 
 @dataclass(frozen=True)
@@ -379,6 +380,7 @@ class Store:
             )
             self.set_meta("symbol_graph_snapshot", graph.snapshot_id)
             self.set_meta("symbol_graph_language", graph.language)
+            self.set_meta("symbol_graph_revision", SYMBOL_GRAPH_REVISION)
             self.set_meta("symbol_graph_published", generation)
         return True
 
@@ -388,6 +390,8 @@ class Store:
             self._conn.execute("BEGIN")
             generation = self.get_meta(SYMBOL_GRAPH_GENERATION_KEY)
             if generation is None or generation != self.get_meta("symbol_graph_published"):
+                return None
+            if self.get_meta("symbol_graph_revision") != SYMBOL_GRAPH_REVISION:
                 return None
             snapshot = self.get_meta("symbol_graph_snapshot")
             language = self.get_meta("symbol_graph_language")

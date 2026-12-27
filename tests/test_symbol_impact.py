@@ -183,6 +183,126 @@ def test_conservative_bindings_skip_reassignment_and_uncertain_imports():
     }
 
 
+def test_submodules_require_direct_import_evidence():
+    graph = analyze(
+        {
+            "pkg/__init__.py": "",
+            "pkg/auth.py": "def login(): pass\n",
+            "pkg/other.py": "def target(): pass\n",
+            "pkg/use.py": (
+                "from . import other as relative\n"
+                "from pkg import auth as absolute\n"
+                "import pkg.auth\n"
+                "pkg.other.target()\n"
+                "import pkg.other\n"
+                "def use():\n"
+                "    pkg.auth.login()\n"
+                "    pkg.other.target()\n"
+                "    relative.target()\n"
+                "    absolute.login()\n"
+                "    pkg.unimported.target()\n"
+                "def local():\n"
+                "    import pkg.auth\n"
+                "    pkg.other.target()\n"
+                "    import pkg.other\n"
+                "    pkg.other.target()\n"
+                "def rebound():\n"
+                "    import pkg.auth\n"
+                "    pkg = None\n"
+                "    pkg.auth.login()\n"
+            ),
+            "pkg/unimported.py": "def target(): pass\n",
+            "exports/__init__.py": "from pkg.other import target as exported\n",
+            "namespace/child.py": "def work(): pass\n",
+            "dynamic/__init__.py": "def __getattr__(name): return None\n",
+            "dynamic/child.py": "def work(): pass\n",
+            "regular.py": "",
+            "regular/child.py": "def work(): pass\n",
+            "consumer.py": (
+                "from namespace import child\n"
+                "def run(): child.work()\n"
+                "import pkg.auth\n"
+                "pkg.other.target()\n"
+                "from exports import exported\n"
+                "exported()\n"
+                "from dynamic import child as dynamic_child\n"
+                "dynamic_child.work()\n"
+                "import regular.child as shadowed\n"
+                "shadowed.work()\n"
+            ),
+        }
+    )
+    assert {
+        (site.file, site.range.start_line, site.target)
+        for site in graph.sites
+        if site.resolution == "resolved"
+    } == {
+        ("pkg/use.py", 7, "pkg/auth.py::login"),
+        ("pkg/use.py", 8, "pkg/other.py::target"),
+        ("pkg/use.py", 9, "pkg/other.py::target"),
+        ("pkg/use.py", 10, "pkg/auth.py::login"),
+        ("pkg/use.py", 16, "pkg/other.py::target"),
+        ("consumer.py", 2, "namespace/child.py::work"),
+    }
+
+
+def test_definition_headers_use_outer_bindings_and_own_their_evidence():
+    graph = analyze(
+        {
+            "api.py": (
+                "from __future__ import annotations\n"
+                "class Base: pass\n"
+                "def callback(): pass\n"
+                "def decorate(): pass\n"
+                "def marker(): pass\n"
+                "class Child(Base):\n"
+                "    def local(self): pass\n"
+                "    @decorate()\n"
+                "    def method(self, cb=local, *, typed: marker()) -> Base:\n"
+                "        return local()\n"
+                "def caller(cb=callback): pass\n"
+                "def use(): return Child()\n"
+                "def indirect(): caller()\n"
+                "def quoted(value: 'Base'): pass\n"
+                "callback\n"
+                "def meta(): pass\n"
+                "class Custom(metaclass=meta()): pass\n"
+            )
+        }
+    )
+    result = query_symbol_graph(graph, "Base")
+    assert result["blast_score"] == 2.5
+    assert {item["id"] for item in result["direct"]["items"]} == {
+        "api.py::Child",
+        "api.py::Child.method",
+    }
+    assert result["transitive"]["items"][0]["path"] == [
+        "api.py::Base",
+        "api.py::Child",
+        "api.py::use",
+    ]
+    assert result["module_evidence"]["total"] == 0
+    assert query_symbol_graph(graph, "callback")["blast_score"] == 1.5
+    assert {
+        (site.source, site.target, site.kind, site.range.start_line)
+        for site in graph.sites
+        if site.resolution == "resolved"
+    } >= {
+        ("api.py::Child.method", "api.py::Child.local", "reference", 9),
+        ("api.py::Child.method", "api.py::decorate", "call", 8),
+        ("api.py::Child.method", "api.py::marker", "reference", 9),
+        (None, "api.py::callback", "reference", 15),
+        ("api.py::Custom", "api.py::meta", "call", 17),
+    }
+    assert not any(
+        site.target == "api.py::marker" and site.kind == "call" for site in graph.sites
+    )
+    assert not any(
+        site.range.start_line == 10 and site.resolution == "resolved"
+        for site in graph.sites
+    )
+
+
 def test_source_snapshot_isolation_and_coverage(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "auth.py").write_text("def different(): pass\n", encoding="utf-8")
@@ -407,6 +527,68 @@ def test_file_export_fallback_without_a_database(tmp_path):
             artifacts, "validate", file_path="auth.py", db_path="elsewhere.db"
         )
         assert "file_fallback" not in missing
+
+
+def test_cli_symbol_file_exact_paths_before_suffixes(tmp_path, monkeypatch, capsys):
+    for file in (
+        "auth.py",
+        "a/auth.py",
+        "b/auth.py",
+        "a/login.py",
+        "b/login.py",
+        "b/only.py",
+    ):
+        path = tmp_path / file
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(tmp_path))
+    monkeypatch.chdir(tmp_path / "a")
+    capsys.readouterr()
+    for selector, flags, target in (
+        ("validate", ["--file", "auth.py"], "auth.py::validate"),
+        ("validate", ["--file", "./auth.py"], "a/auth.py::validate"),
+        ("validate", ["--file", r".\auth.py"], "a/auth.py::validate"),
+        ("validate", ["--file", "login.py"], "a/login.py::validate"),
+        ("validate", ["--file", "../b/login.py"], "b/login.py::validate"),
+        ("a/login.py::validate", [], "a/login.py::validate"),
+    ):
+        monkeypatch.setattr(
+            sys, "argv", ["blastradius", "symbol-impact", selector, *flags]
+        )
+        main()
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert json.loads(captured.out)["target"]["id"] == target
+
+    with Artifacts(tmp_path) as artifacts:
+        for missing in ("./only.py", str(tmp_path / "only.py")):
+            result = indexed_symbol_impact(artifacts, "validate", file_path=missing)
+            assert result["reason"] == "file_not_indexed"
+        result = indexed_symbol_impact(artifacts, "only.py::validate")
+        assert result["reason"] == "file_not_indexed"
+        result = indexed_symbol_impact(artifacts, "validate", file_path="only.py")
+        assert result["target"]["id"] == "b/only.py::validate"
+        with pytest.raises(ValueError, match="Ambiguous file login.py"):
+            indexed_symbol_impact(artifacts, "validate", file_path="login.py")
+
+
+def test_older_symbol_graph_requires_reanalysis(tmp_path):
+    (tmp_path / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(tmp_path))
+    with closing(sqlite3.connect(db_path_for(tmp_path))) as connection, connection:
+        connection.execute("DELETE FROM index_meta WHERE key = 'symbol_graph_revision'")
+
+    with Artifacts(tmp_path) as artifacts:
+        old = indexed_symbol_impact(artifacts, "auth.py::validate")
+    assert old["status"] == "unavailable"
+    assert old["reason"] == "symbol_graph_not_ready"
+    assert "blastradius analyze" in old["hint"]
+    assert old["file_fallback"]["result"]["target"] == {"id": "auth.py"}
+    assert "blast_score" not in old
+
+    build(str(tmp_path))
+    with Artifacts(tmp_path) as artifacts:
+        assert indexed_symbol_impact(artifacts, "auth.py::validate")["status"] == "ok"
 
 
 def test_failed_refresh_keeps_the_file_fallback(tmp_path, monkeypatch):

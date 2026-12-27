@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import posixpath
 from pathlib import Path
 
 from blastradius.artifacts import Artifacts, resolve_file_id
@@ -26,13 +27,26 @@ def _unavailable(reason: str, graph: SymbolGraph | None = None) -> dict:
 
 
 def _resolve_file(
-    file: str, paths: set[str], repository: Path, base: Path
+    file: str, paths: set[str], repository: Path, base: Path, *, indexed_id: bool
 ) -> str | None:
-    """Accept repository-relative paths and paths relative to the caller."""
-    candidate = resolve_file_id(file, paths, repository)
-    if candidate is not None or Path(file).is_absolute():
-        return candidate
-    return resolve_file_id(str(base / file), paths, repository)
+    """Check both exact path contexts before trying suffix shorthand."""
+    if indexed_id:
+        return file if file in paths else None
+
+    normalized = file.replace("\\", "/")
+    path = Path(normalized)
+    exact_only = path.is_absolute() or normalized.startswith(("./", "../"))
+    clean = posixpath.normpath(normalized)
+    if not exact_only and clean in paths:
+        return clean
+
+    absolute = (base / path).resolve()
+    root = repository.resolve()
+    if absolute.is_relative_to(root):
+        candidate = absolute.relative_to(root).as_posix()
+        if candidate in paths:
+            return candidate
+    return None if exact_only else resolve_file_id(clean, paths, repository)
 
 
 def _file_fallback(data: dict, file: str) -> dict | None:
@@ -47,7 +61,9 @@ def _file_fallback(data: dict, file: str) -> dict | None:
     }
 
 
-def _without_database(artifacts: Artifacts, file: str | None, explicit: bool) -> dict:
+def _without_database(
+    artifacts: Artifacts, file: str | None, *, indexed_id: bool, explicit: bool
+) -> dict:
     result = _unavailable("database_missing")
     result["hint"] = "Run blastradius analyze <repo> to build the symbol graph."
     if file is not None and not explicit:
@@ -58,9 +74,10 @@ def _without_database(artifacts: Artifacts, file: str | None, explicit: bool) ->
             return result
         file_id = _resolve_file(
             file,
-            {node["id"] for node in data["nodes"]},
+            {node["id"] for node in data["nodes"] if node.get("type") != "import"},
             graph_path.parent,
             artifacts.base,
+            indexed_id=indexed_id,
         )
         if file_id is not None:
             fallback = _file_fallback(data, file_id)
@@ -82,14 +99,17 @@ def indexed_symbol_impact(
         raise ValueError("symbol must not be empty")
     if max_depth is not None and (type(max_depth) is not int or max_depth < 1):
         raise ValueError("max_depth must be a positive integer")
-    if file_path is None and "::" in symbol:
+    indexed_id = file_path is None and "::" in symbol
+    if indexed_id:
         file_path = symbol.rpartition("::")[0]
 
     try:
         database = artifacts.find(_DATABASE, db_path)
         store = artifacts.database(database)
     except FileNotFoundError:
-        return _without_database(artifacts, file_path, db_path is not None)
+        return _without_database(
+            artifacts, file_path, indexed_id=indexed_id, explicit=db_path is not None
+        )
 
     graph = store.read_symbol_graph()
     file_id = None
@@ -99,13 +119,12 @@ def indexed_symbol_impact(
             repository = database.parent.parent
         elif not repository.is_absolute():
             repository = artifacts.base
+        paths = store.current_file_paths()
         if graph is not None:
-            file_id = _resolve_file(
-                file_path, set(graph.files), repository, artifacts.base
-            )
-        if file_id is None:
-            paths = store.current_file_paths()
-            file_id = _resolve_file(file_path, paths, repository, artifacts.base)
+            paths.update(graph.files)
+        file_id = _resolve_file(
+            file_path, paths, repository, artifacts.base, indexed_id=indexed_id
+        )
 
     if graph is None:
         result = _unavailable("symbol_graph_not_ready")

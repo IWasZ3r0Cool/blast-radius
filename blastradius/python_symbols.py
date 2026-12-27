@@ -46,7 +46,7 @@ class _Binding:
     kind: str
     value: str
     position: tuple[int, int] = (0, 0)
-    imported_name: str = ""
+    imports: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -80,17 +80,23 @@ class _Module:
 
 
 def _definition_expressions(node: ast.AST):
-    """Header expressions run outside the definition's body scope."""
-    yield from node.decorator_list
+    """Yield header expressions and whether each is a signature annotation."""
+    for decorator in node.decorator_list:
+        yield decorator, False
     if getattr(node, "type_params", ()):
         return
     if isinstance(node, ast.ClassDef):
-        yield from node.bases
-        yield from node.keywords
+        for expr in (*node.bases, *node.keywords):
+            yield expr, False
         return
-    yield node.args
+    for default in (*node.args.defaults, *node.args.kw_defaults):
+        if default is not None:
+            yield default, False
+    for arg in _parameters(node.args):
+        if arg.annotation is not None:
+            yield arg.annotation, True
     if node.returns is not None:
-        yield node.returns
+        yield node.returns, True
 
 
 def _parameters(args: ast.arguments):
@@ -123,8 +129,9 @@ class _Collect(ast.NodeVisitor):
     def _bind(self, name, node, kind="unknown", value="", imported_name=""):
         if self.depth:
             kind = "conditional"
+        imports = (imported_name,) if imported_name else ()
         self.scope.bindings[name].append(
-            _Binding(kind, value, (node.end_lineno, node.end_col_offset), imported_name)
+            _Binding(kind, value, (node.end_lineno, node.end_col_offset), imports)
         )
 
     def _definition(self, node):
@@ -159,7 +166,7 @@ class _Collect(ast.NodeVisitor):
             "decorated" if unknown_decorator or custom_class else "symbol",
             decl.id,
         )
-        for expr in _definition_expressions(node):
+        for expr, _ in _definition_expressions(node):
             self.visit(expr)
 
         child = _Scope(scope.parent if scope.is_class else scope, decl)
@@ -276,6 +283,7 @@ class _Resolution:
     kind: str
     value: str = ""
     method: str = ""
+    loaded_modules: tuple[str, ...] = ()
 
 
 def _unknown(reason):
@@ -293,9 +301,23 @@ def _local_binding(scope: _Scope, name: str, before=None) -> _Binding | None:
     bindings = scope.bindings.get(name, ())
     if not bindings:
         return None
-    if len(bindings) != 1:
-        return _Binding("ambiguous_binding", "")
     binding = bindings[0]
+    if len(bindings) > 1:
+        if binding.kind != "module" or any(
+            other.kind != "module" or other.value != binding.value
+            for other in bindings[1:]
+        ):
+            return _Binding("ambiguous_binding", "")
+        # Repeated dotted imports extend one binding. A later import in this
+        # scope does not establish its submodule before it runs.
+        imports = tuple(
+            item.imports[0]
+            for item in bindings
+            if before is None or item.position < before
+        )
+        if imports:
+            return _Binding("module", binding.value, imports=imports)
+        return _Binding("binding_before_declaration", "")
     if before is not None and binding.position >= before:
         return _Binding("binding_before_declaration", "")
     return binding
@@ -315,12 +337,43 @@ class _Resolve:
             if scope.is_class
         }
 
-    def _module_attribute(self, module: str, name: str) -> _Resolution:
+    def _is_package(self, module: str) -> bool:
+        matches = self.modules.get(module, ())
+        if not matches:
+            return module in self.prefixes
+        return (
+            len(matches) == 1 and PurePosixPath(matches[0].file).name == "__init__.py"
+        )
+
+    def _module_available(self, module: str) -> bool:
+        if module not in self.modules and module not in self.prefixes:
+            return False
+        parent = module.rpartition(".")[0]
+        while parent:
+            if not self._is_package(parent):
+                return False
+            parent = parent.rpartition(".")[0]
+        return True
+
+    def _module_member(
+        self,
+        module: str,
+        name: str,
+        *,
+        loaded: tuple[str, ...] = (),
+        from_import: bool = False,
+    ) -> _Resolution:
         matches = self.modules.get(module, ())
         if len(matches) > 1:
             return _unknown("ambiguous_module")
+        if not self._module_available(module):
+            return _unknown("module_not_indexed")
         child = f"{module}.{name}"
-        submodule = child in self.modules or child in self.prefixes
+        submodule = any(
+            path == child or path.startswith(child + ".") for path in loaded
+        )
+        if from_import:
+            submodule = self._module_available(child)
         binding = _local_binding(matches[0].scope, name) if matches else None
         if binding is not None:
             if submodule:
@@ -331,7 +384,13 @@ class _Resolve:
                 return _Resolution("inferred", binding.value, "decorated_binding")
             return _unknown("unsupported_module_member")
         if submodule:
-            return _Resolution("module", child, "module_attribute")
+            if (
+                from_import
+                and matches
+                and _local_binding(matches[0].scope, "__getattr__")
+            ):
+                return _unknown("dynamic_module_member")
+            return _Resolution("module", child, "module_attribute", loaded)
         return _unknown("module_member_not_indexed")
 
     def _name(self, scope: _Scope, node: ast.Name) -> _Resolution:
@@ -344,13 +403,14 @@ class _Resolve:
                 if binding.kind == "decorated":
                     return _Resolution("inferred", binding.value, "decorated_binding")
                 if binding.kind == "module":
-                    imported = binding.imported_name
-                    if imported in self.modules or imported in self.prefixes:
-                        return _Resolution("module", binding.value, "import_alias")
+                    if all(self._module_available(path) for path in binding.imports):
+                        return _Resolution(
+                            "module", binding.value, "import_alias", binding.imports
+                        )
                     return _unknown("module_not_indexed")
                 if binding.kind == "from" and binding.value:
-                    imported = self._module_attribute(
-                        binding.value, binding.imported_name
+                    imported = self._module_member(
+                        binding.value, binding.imports[0], from_import=True
                     )
                     if imported.kind in {"module", "symbol"}:
                         return _Resolution(imported.kind, imported.value, "from_import")
@@ -379,7 +439,9 @@ class _Resolve:
             return _unknown("dynamic_callable")
         receiver = self.expression(scope, node.value)
         if receiver.kind == "module":
-            return self._module_attribute(receiver.value, node.attr)
+            return self._module_member(
+                receiver.value, node.attr, loaded=receiver.loaded_modules
+            )
         if receiver.kind in {"symbol", "instance"} and receiver.value in self.classes:
             cls = self.classes[receiver.value]
             binding = _local_binding(cls, node.attr)
@@ -413,6 +475,8 @@ class _Evidence(ast.NodeVisitor):
         self.module = module
         self.resolver = resolver
         self.scope = module.scope
+        self.owner: Declaration | None = None
+        self.in_annotation = False
         self.sites: list[Site] = []
 
     def _site(self, node, kind, resolution, method, target=None):
@@ -423,7 +487,7 @@ class _Evidence(ast.NodeVisitor):
                 kind,
                 resolution,
                 method,
-                self.scope.owner.id if self.scope.owner else None,
+                self.owner.id if self.owner else None,
                 target,
             )
         )
@@ -438,23 +502,29 @@ class _Evidence(ast.NodeVisitor):
             self._site(node, kind, "unresolved", match.method or "unsupported_callable")
 
     def _definition(self, node):
+        child = self.module.scopes[node]
+        owner, self.owner = self.owner, child.owner
         if getattr(node, "type_params", ()):
             self._site(
                 node, "reference", "unresolved", "unsupported_type_parameter_scope"
             )
-        for expr in _definition_expressions(node):
+        for expr, is_annotation in _definition_expressions(node):
+            self.in_annotation = is_annotation
             self.visit(expr)
-        scope, self.scope = self.scope, self.module.scopes[node]
+        self.in_annotation = False
+        scope, self.scope = self.scope, child
         for statement in node.body:
             self.visit(statement)
-        self.scope = scope
+        self.scope, self.owner = scope, owner
 
     visit_FunctionDef = _definition
     visit_AsyncFunctionDef = _definition
     visit_ClassDef = _definition
 
     def visit_Call(self, node):
-        if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+        if self.in_annotation:
+            self._record(node.func, "reference")
+        elif isinstance(node.func, ast.Name) and node.func.id == "getattr":
             match = self.resolver.expression(self.scope, node.func)
             if match.kind == "unknown" and match.method == "name_not_indexed":
                 self._site(node.func, "call", "unresolved", "dynamic_attribute_lookup")

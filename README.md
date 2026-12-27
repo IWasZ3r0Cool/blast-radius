@@ -848,16 +848,20 @@ Use the same selector and file with MCP `get_symbol_impact`.
 
 `NAME` accepts a short name, a qualified name such as `Validator.validate_token`,
 or the returned `target.id`. `--file` narrows the lookup. `--db` selects the SQLite
-artifact and corresponds to MCP `db_path`. By default the query searches every
-reachable indexed dependent. `--max-depth` or MCP `max_depth` sets a positive
-hop limit.
+artifact and corresponds to MCP `db_path`. A bare file path checks the repository
+root first, then the working directory, then tries a unique suffix match. Absolute
+paths and paths starting with `./` or `../` must match an indexed file exactly.
+MCP uses the server's repository context for paths relative to the working
+directory. By default the query searches every reachable indexed dependent.
+`--max-depth` or MCP `max_depth` sets a positive hop limit.
 
 **Version 1 JSON.** `status` is `ok`, `ambiguous`, `not_found`, or `unavailable`.
 Ambiguous names return `candidates` with IDs, paths, and declaration ranges.
 Source ranges use one-based lines and zero-based UTF-8 byte columns, with an
 exclusive end column. `index_scope` identifies the analyzed snapshot and marks
-worktree freshness as `unchecked`. Run `blastradius analyze <repo>` to refresh
-symbol data, including after upgrading an existing SQLite index. When the query
+worktree freshness as `unchecked`. After an upgrade that changes symbol extraction,
+run `blastradius analyze <repo>` to rebuild the symbol graph. A query against an
+older graph returns `symbol_graph_not_ready` and a rebuild hint. When the query
 identifies a file and a file result is available, an unavailable or missing symbol
 result can include `file_fallback` with a separately labeled file-impact score.
 
@@ -877,8 +881,11 @@ as lower bounds. Totals and omissions in that case describe discovered nodes.
 
 **Coverage.** The Python resolver recognizes declarations, same-file and
 cross-file direct calls, explicit import aliases, class-qualified methods, and
-non-call references such as passing an indexed function as a callback. It
-respects lexical shadowing and skips strings and comments. Module-level
+non-call references such as passing an indexed function as a callback. Qualified
+submodule references use direct import evidence. Definition headers contribute
+dependencies to their declaration. Directly resolved signature annotations count
+as static references, including calls written in annotations. The resolver respects
+lexical shadowing and skips strings and comments. Module-level
 evidence is visible separately from symbol counts. `target_uncertainty` shows
 inferred sites for the selected declaration. The coverage summary also includes
 unresolved calls, including calls through instance

@@ -591,16 +591,15 @@ def _cmd_symbol_impact(args: argparse.Namespace) -> None:
     from blastradius.reporter import encode_agent_impact
     from blastradius.symbol_impact import indexed_symbol_impact
 
-    file = args.file or args.symbol.rpartition("::")[0] or None
     db_path = args.db
-    if db_path is None and file is not None:
-        db_path = find_db(Path(file).parent)
+    if db_path is None and args.file:
+        db_path = find_db(Path(args.file.replace("\\", "/")).parent)
     try:
         with Artifacts(Path.cwd()) as artifacts:
             result = indexed_symbol_impact(
                 artifacts,
                 args.symbol,
-                file_path=file,
+                file_path=args.file,
                 db_path=db_path,
                 max_depth=args.max_depth,
             )

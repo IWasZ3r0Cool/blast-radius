@@ -560,7 +560,7 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
     selected.mkdir()
     (selected / "auth.py").write_text(
         "def validate(): pass\n"
-        "def caller(): validate(); validate()\n"
+        "def caller(cb=validate): validate()\n"
         "def consumer(): caller()\n", encoding="utf-8"
     )
     (selected / "other.py").write_text("def validate(): pass\n", encoding="utf-8")
@@ -577,11 +577,18 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
         for selector, flags, expected in [
             ("validate", [], "ambiguous"),
             ("validate", ["--file", "auth.py", "--max-depth", "1"], "ok"),
+            ("validate", ["--file", "../selected/auth.py", "--max-depth", "1"], "ok"),
             ("absent", ["--file", "auth.py"], "not_found"),
+            ("validate", ["--file", "auth.py"], "unavailable"),
         ]:
+            if expected == "unavailable":
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute(
+                        "DELETE FROM index_meta WHERE key = 'symbol_graph_revision'"
+                    )
             args = {"symbol": selector, "db_path": db}
             if "--file" in flags:
-                args["file_path"] = "auth.py"
+                args["file_path"] = flags[flags.index("--file") + 1]
             if "--max-depth" in flags:
                 args["max_depth"] = 1
             command = [
@@ -606,6 +613,9 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
                 assert result["candidates"]["total"] == 2
             else:
                 assert result["file_fallback"]["kind"] == "file_impact"
+                if expected == "unavailable":
+                    assert result["reason"] == "symbol_graph_not_ready"
+                    assert "blastradius analyze" in result["hint"]
 
 
 def test_modern_discovery_and_every_advertised_revision(tmp_path):
