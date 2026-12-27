@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -11,6 +12,7 @@ from blastradius.cli import (
     _cmd_dependencies,
     _cmd_impact,
     _resolve_cli_file_id,
+    main,
 )
 
 
@@ -135,6 +137,7 @@ def cli_graph(tmp_path):
         ("impact", "text"),
         ("impact", "json"),
         ("impact", "report"),
+        ("impact", "agent"),
         ("dependencies", "text"),
         ("dependencies", "json"),
     ],
@@ -146,6 +149,8 @@ def test_cli_ambiguity_has_no_output(cli_graph, tmp_path, capsys, command, mode)
         argv.append("--json")
     elif mode == "report":
         argv.extend(["--out", str(report)])
+    elif mode == "agent":
+        argv.append("--agent-format")
     handler = _cmd_impact if command == "impact" else _cmd_dependencies
     with pytest.raises(SystemExit) as error:
         handler(_build_parser().parse_args(argv))
@@ -215,3 +220,43 @@ def test_dependencies_missing_file(cli_graph, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "File not found in index: missing.py\n"
+
+
+def test_agent_impact_resolves_path_from_parent_directory(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "blastradius.json").write_text(
+        json.dumps({"nodes": [{"id": "src/auth.py"}], "links": []}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["blastradius", "impact", "repo/src/auth.py", "--agent-format"]
+    )
+
+    main()
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["target"] == {"id": "src/auth.py"}
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        (["--agent-format", "--json"], "--agent-format cannot be combined"),
+        (["--agent-format", "--out", "unused.md"], "--agent-format cannot be combined"),
+        (["--agent-format", "--as-of", "HEAD"], "--agent-format cannot be combined"),
+        (["--all-dependents"], "--all-dependents requires --agent-format"),
+    ],
+)
+def test_agent_format_rejects_incompatible_options(
+    options, message, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "argv", ["blastradius", "impact", "service.py", *options])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert message in captured.err
