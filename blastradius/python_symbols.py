@@ -15,6 +15,7 @@ from blastradius.symbol_graph import Declaration, Site, SourceRange, SymbolGraph
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _METHOD_DECORATORS = {"staticmethod", "classmethod"}
+_UNPARSED_IMPORT = "unparsed_import"
 _CONDITIONAL_STATEMENTS = (
     ast.If,
     ast.For,
@@ -53,6 +54,8 @@ class _Binding:
 class _Scope:
     parent: _Scope | None = None
     owner: Declaration | None = None
+    header_scope: _Scope | None = None
+    private_prefix: str = ""
     bindings: dict[str, list[_Binding]] = field(
         default_factory=lambda: defaultdict(list)
     )
@@ -62,10 +65,21 @@ class _Scope:
     wildcard: bool = False
     receiver: str | None = None
     receiver_class: _Scope | None = None
+    receiver_kind: str = "instance"
 
     @property
     def is_class(self) -> bool:
         return self.owner is not None and self.owner.kind == "class"
+
+    def runtime_name(self, name: str) -> str:
+        if (
+            self.private_prefix
+            and name.startswith("__")
+            and not name.endswith("__")
+            and "." not in name
+        ):
+            return f"_{self.private_prefix}{name}"
+        return name
 
 
 @dataclass
@@ -130,7 +144,7 @@ class _Collect(ast.NodeVisitor):
         if self.depth:
             kind = "conditional"
         imports = (imported_name,) if imported_name else ()
-        self.scope.bindings[name].append(
+        self.scope.bindings[self.scope.runtime_name(name)].append(
             _Binding(kind, value, (node.end_lineno, node.end_col_offset), imports)
         )
 
@@ -154,35 +168,27 @@ class _Collect(ast.NodeVisitor):
             _range(node, decorators=True),
         )
         self.module.declarations.append(decl)
-        known_decorators = _METHOD_DECORATORS if kind == "method" else set()
-        unknown_decorator = any(
-            not isinstance(item, ast.Name) or item.id not in known_decorators
-            for item in node.decorator_list
-        )
-        custom_class = isinstance(node, ast.ClassDef) and bool(node.keywords)
-        self._bind(
-            node.name,
-            node,
-            "decorated" if unknown_decorator or custom_class else "symbol",
-            decl.id,
-        )
+        self._bind(node.name, node, "symbol", decl.id)
         for expr, _ in _definition_expressions(node):
             self.visit(expr)
 
-        child = _Scope(scope.parent if scope.is_class else scope, decl)
-        child.blocked.update(param.name for param in getattr(node, "type_params", ()))
+        child = _Scope(
+            scope.parent if scope.is_class else scope,
+            decl,
+            header_scope=scope,
+            private_prefix=node.name.lstrip("_")
+            if kind == "class"
+            else scope.private_prefix,
+        )
+        child.blocked.update(
+            child.runtime_name(param.name) for param in getattr(node, "type_params", ())
+        )
         self.module.scopes[node] = child
         if isinstance(node, _FUNCTIONS):
             for arg in _parameters(node.args):
-                child.bindings[arg.arg].append(_Binding("unknown", ""))
-            positional = node.args.posonlyargs + node.args.args
-            static = any(
-                isinstance(item, ast.Name) and item.id == "staticmethod"
-                for item in node.decorator_list
-            )
-            if scope.is_class and positional and not static:
-                child.receiver = positional[0].arg
-                child.receiver_class = scope
+                child.bindings[child.runtime_name(arg.arg)].append(
+                    _Binding("unknown", "")
+                )
         self.scope = child
         depth, self.depth = self.depth, 0
         for statement in node.body:
@@ -196,16 +202,17 @@ class _Collect(ast.NodeVisitor):
     def visit_Import(self, node):
         for alias in node.names:
             first = alias.name.partition(".")[0]
+            endpoint = self.scope.runtime_name(alias.name)
             self._bind(
                 alias.asname or first,
                 node,
                 "module",
-                alias.name if alias.asname else first,
-                alias.name,
+                endpoint if alias.asname else endpoint.partition(".")[0],
+                endpoint,
             )
 
     def visit_ImportFrom(self, node):
-        module = node.module or ""
+        module = self.scope.runtime_name(node.module or "")
         if node.level:
             package = self.module.package.split(".") if self.module.package else []
             if node.level > len(package):
@@ -217,7 +224,9 @@ class _Collect(ast.NodeVisitor):
             if alias.name == "*":
                 self.scope.wildcard = True
             else:
-                self._bind(alias.asname or alias.name, node, "from", module, alias.name)
+                member = self.scope.runtime_name(alias.name)
+                kind = "from" if member == alias.name else "from_private"
+                self._bind(alias.asname or alias.name, node, kind, module, member)
 
     def visit_Name(self, node):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -229,10 +238,12 @@ class _Collect(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Global(self, node):
-        self.scope.globals.update(node.names)
+        self.scope.globals.update(self.scope.runtime_name(name) for name in node.names)
 
     def visit_Nonlocal(self, node):
-        self.scope.nonlocals.update(node.names)
+        self.scope.nonlocals.update(
+            self.scope.runtime_name(name) for name in node.names
+        )
 
     def visit_ExceptHandler(self, node):
         if node.name:
@@ -303,6 +314,8 @@ def _local_binding(scope: _Scope, name: str, before=None) -> _Binding | None:
         return None
     binding = bindings[0]
     if len(bindings) > 1:
+        if before is not None and all(item.position >= before for item in bindings):
+            return _Binding("binding_before_declaration", "")
         if binding.kind != "module" or any(
             other.kind != "module" or other.value != binding.value
             for other in bindings[1:]
@@ -323,37 +336,134 @@ def _local_binding(scope: _Scope, name: str, before=None) -> _Binding | None:
     return binding
 
 
+def _lexical_binding(
+    scope: _Scope | None, name: str, position: tuple[int, int] | None
+) -> tuple[_Scope, _Binding] | None:
+    while scope is not None:
+        binding = _local_binding(scope, name, position)
+        if binding is not None:
+            if binding.kind != "binding_before_declaration":
+                return scope, binding
+            if scope.is_class:
+                # LOAD_NAME falls back to globals for a class-local name
+                # whose assignment has not run, even inside a closure.
+                while scope.parent is not None:
+                    scope = scope.parent
+                continue
+            return (scope, binding) if scope.parent is not None else None
+        if not scope.is_class:
+            position = None
+        scope = scope.parent
+    return None
+
+
+@dataclass(frozen=True)
+class _ImportTarget:
+    file: str | None = None
+    directories: tuple[str, ...] = ()
+    reason: str = ""
+
+
 class _Resolve:
-    def __init__(self, modules: dict[str, list[_Module]], all_modules: list[_Module]):
-        self.modules = modules
-        self.prefixes = set()
-        for module in modules:
-            parts = module.split(".")
-            self.prefixes.update(".".join(parts[:n]) for n in range(1, len(parts)))
+    def __init__(self, files: dict[str, str], modules: list[_Module], src_layout: bool):
+        self.files = files
+        self.modules = {module.file: module for module in modules}
+        self.directories = {
+            parent.as_posix()
+            for file in files
+            for parent in PurePosixPath(file).parents
+        }
+        roots = (".", "src") if src_layout else (".",)
+        self.import_targets = {"": _ImportTarget(directories=roots)}
         self.classes = {
             scope.owner.id: scope
-            for module in all_modules
+            for module in modules
             for scope in module.scopes.values()
             if scope.is_class
         }
+        self.decorated: set[str] = set()
+        self.blocked_namespace_members: set[tuple[_ImportTarget, str]] = set()
+        for module in modules:
+            for node, scope in module.scopes.items():
+                self._classify_definition(node, scope)
 
-    def _is_package(self, module: str) -> bool:
-        matches = self.modules.get(module, ())
-        if not matches:
-            return module in self.prefixes
-        return (
-            len(matches) == 1 and PurePosixPath(matches[0].file).name == "__init__.py"
-        )
+    def _classify_definition(self, node, scope: _Scope) -> None:
+        decorators = node.decorator_list
+        builtin_decorators = [
+            item.id
+            for item in decorators
+            if scope.owner.kind == "method"
+            and isinstance(item, ast.Name)
+            and item.id in _METHOD_DECORATORS
+            and _lexical_binding(scope.header_scope, item.id, _position(item)) is None
+        ]
+        custom_class = isinstance(node, ast.ClassDef) and node.keywords
+        if len(builtin_decorators) != len(decorators) or custom_class:
+            self.decorated.add(scope.owner.id)
+        if scope.owner.kind == "method" and "staticmethod" not in builtin_decorators:
+            positional = node.args.posonlyargs + node.args.args
+            if positional:
+                scope.receiver = scope.runtime_name(positional[0].arg)
+                scope.receiver_class = scope.header_scope
+                if len(decorators) == 1 and builtin_decorators == ["classmethod"]:
+                    scope.receiver_kind = "class_receiver"
 
-    def _module_available(self, module: str) -> bool:
-        if module not in self.modules and module not in self.prefixes:
-            return False
-        parent = module.rpartition(".")[0]
-        while parent:
-            if not self._is_package(parent):
-                return False
-            parent = parent.rpartition(".")[0]
-        return True
+    def _declaration(self, binding: _Binding, method: str) -> _Resolution:
+        if binding.value in self.decorated:
+            return _Resolution("inferred", binding.value, "decorated_binding")
+        return _Resolution("symbol", binding.value, method)
+
+    def _import_target(self, name: str) -> _ImportTarget:
+        cached = self.import_targets.get(name)
+        if cached is not None:
+            return cached
+        target = self.import_targets[""]
+        prefix = ""
+        for member in name.split("."):
+            if target.reason:
+                break
+            prefix = f"{prefix}.{member}" if prefix else member
+            if prefix not in self.import_targets:
+                self.import_targets[prefix] = self._find_module(target, member)
+            target = self.import_targets[prefix]
+        self.import_targets[name] = target
+        return target
+
+    def _find_module(self, parent: _ImportTarget, name: str) -> _ImportTarget:
+        regular = []
+        namespaces = []
+        for directory in parent.directories:
+            stem = PurePosixPath(directory, name).as_posix()
+            initializer = f"{stem}/__init__.py"
+            module = f"{stem}.py"
+            if initializer in self.files:
+                regular.append(_ImportTarget(initializer, (stem,)))
+            elif module in self.files:
+                regular.append(_ImportTarget(module))
+            elif stem in self.directories:
+                namespaces.append(stem)
+        if len(regular) > 1:
+            return _ImportTarget(reason="ambiguous_module")
+        if regular:
+            target = regular[0]
+            return (
+                target
+                if self.files[target.file] == "parsed"
+                else _ImportTarget(reason=_UNPARSED_IMPORT)
+            )
+        if namespaces:
+            return _ImportTarget(directories=tuple(namespaces))
+        return _ImportTarget(reason="module_not_indexed")
+
+    def _import_error(self, endpoints: tuple[str, ...]) -> str:
+        reason = ""
+        for endpoint in endpoints:
+            error = self._import_target(endpoint).reason
+            if not error:
+                return ""
+            if not reason or error == _UNPARSED_IMPORT:
+                reason = error
+        return reason
 
     def _module_member(
         self,
@@ -363,74 +473,83 @@ class _Resolve:
         loaded: tuple[str, ...] = (),
         from_import: bool = False,
     ) -> _Resolution:
-        matches = self.modules.get(module, ())
-        if len(matches) > 1:
-            return _unknown("ambiguous_module")
-        if not self._module_available(module):
-            return _unknown("module_not_indexed")
+        target = self._import_target(module)
+        if target.reason:
+            return _unknown(target.reason)
+        if (target, name) in self.blocked_namespace_members:
+            return _unknown("dynamic_module_member")
+        module_scope = self.modules[target.file].scope if target.file else None
         child = f"{module}.{name}"
-        submodule = any(
-            path == child or path.startswith(child + ".") for path in loaded
+        endpoints = tuple(
+            path for path in loaded if path == child or path.startswith(child + ".")
         )
+        error = self._import_error(endpoints or loaded)
+        if error:
+            if endpoints:
+                # Keep enough context to identify the failing branch if the
+                # next attribute selects a more specific import endpoint.
+                return _Resolution("unknown", child, error, endpoints)
+            return _unknown(error)
+        submodule = bool(endpoints)
+        child_reason = ""
         if from_import:
-            submodule = self._module_available(child)
-        binding = _local_binding(matches[0].scope, name) if matches else None
+            child_reason = self._import_target(child).reason
+            submodule = child_reason != "module_not_indexed"
+        binding = (
+            _local_binding(module_scope, name) if module_scope is not None else None
+        )
         if binding is not None:
-            if submodule:
+            if submodule and child_reason != _UNPARSED_IMPORT:
                 return _unknown("ambiguous_module_member")
             if binding.kind == "symbol":
-                return _Resolution("symbol", binding.value, "module_attribute")
-            if binding.kind == "decorated":
-                return _Resolution("inferred", binding.value, "decorated_binding")
+                return self._declaration(binding, "module_attribute")
             return _unknown("unsupported_module_member")
         if submodule:
             if (
                 from_import
-                and matches
-                and _local_binding(matches[0].scope, "__getattr__")
+                and module_scope is not None
+                and _local_binding(module_scope, "__getattr__")
             ):
                 return _unknown("dynamic_module_member")
-            return _Resolution("module", child, "module_attribute", loaded)
+            if child_reason:
+                return _unknown(child_reason)
+            return _Resolution("module", child, "module_attribute", endpoints)
         return _unknown("module_member_not_indexed")
 
     def _name(self, scope: _Scope, node: ast.Name) -> _Resolution:
-        position = _position(node)
-        while scope is not None:
-            binding = _local_binding(scope, node.id, position)
-            if binding is not None:
-                if binding.kind == "symbol":
-                    return _Resolution("symbol", binding.value, "lexical_name")
-                if binding.kind == "decorated":
-                    return _Resolution("inferred", binding.value, "decorated_binding")
-                if binding.kind == "module":
-                    if all(self._module_available(path) for path in binding.imports):
-                        return _Resolution(
-                            "module", binding.value, "import_alias", binding.imports
-                        )
-                    return _unknown("module_not_indexed")
-                if binding.kind == "from" and binding.value:
-                    imported = self._module_member(
-                        binding.value, binding.imports[0], from_import=True
-                    )
-                    if imported.kind in {"module", "symbol"}:
-                        return _Resolution(imported.kind, imported.value, "from_import")
-                    return imported
-                if (
-                    binding.kind == "unknown"
-                    and binding.position == (0, 0)
-                    and scope.receiver == node.id
-                    and scope.receiver_class is not None
-                ):
-                    return _Resolution("instance", scope.receiver_class.owner.id)
-                return _unknown(
-                    "unsupported_binding"
-                    if binding.kind in {"unknown", "from"}
-                    else binding.kind
-                )
-            if not scope.is_class:
-                position = None
-            scope = scope.parent
-        return _unknown("name_not_indexed")
+        name = scope.runtime_name(node.id)
+        match = _lexical_binding(scope, name, _position(node))
+        if match is None:
+            return _unknown("name_not_indexed")
+        owner, binding = match
+        if binding.kind == "symbol":
+            return self._declaration(binding, "lexical_name")
+        if binding.kind == "module":
+            error = self._import_error(binding.imports)
+            if error:
+                return _Resolution("unknown", binding.value, error, binding.imports)
+            return _Resolution("module", binding.value, "import_alias", binding.imports)
+        if binding.kind in {"from", "from_private"} and binding.value:
+            # IMPORT_FROM can mangle the member name while the from-list still
+            # requests loading a child using the original spelling.
+            imported = self._module_member(
+                binding.value, binding.imports[0], from_import=binding.kind == "from"
+            )
+            if imported.kind in {"module", "symbol"}:
+                return _Resolution(imported.kind, imported.value, "from_import")
+            return imported
+        if (
+            binding.kind == "unknown"
+            and binding.position == (0, 0)
+            and owner.receiver == name
+            and owner.receiver_class is not None
+        ):
+            return _Resolution(owner.receiver_kind, owner.receiver_class.owner.id)
+        return _unknown(
+            "unsupported_binding"
+            if binding.kind in {"unknown", "from", "from_private"}
+            else binding.kind
+        )
 
     def expression(self, scope: _Scope, node: ast.expr) -> _Resolution:
         if isinstance(node, ast.Name):
@@ -438,36 +557,51 @@ class _Resolve:
         if not isinstance(node, ast.Attribute):
             return _unknown("dynamic_callable")
         receiver = self.expression(scope, node.value)
-        if receiver.kind == "module":
+        name = scope.runtime_name(node.attr)
+        if receiver.kind == "module" or receiver.loaded_modules:
             return self._module_member(
-                receiver.value, node.attr, loaded=receiver.loaded_modules
+                receiver.value, name, loaded=receiver.loaded_modules
             )
-        if receiver.kind in {"symbol", "instance"} and receiver.value in self.classes:
+        if (
+            receiver.kind in {"symbol", "instance", "class_receiver"}
+            and receiver.value in self.classes
+        ):
             cls = self.classes[receiver.value]
-            binding = _local_binding(cls, node.attr)
-            if binding is not None and binding.kind in {"symbol", "decorated"}:
+            binding = _local_binding(cls, name)
+            if binding is not None and binding.kind == "symbol":
+                if receiver.kind == "class_receiver":
+                    return _Resolution(
+                        "inferred", binding.value, "classmethod_dispatch"
+                    )
                 if receiver.kind == "instance":
                     return _Resolution("inferred", binding.value, "instance_dispatch")
-                if binding.kind == "decorated":
-                    return _Resolution("inferred", binding.value, "decorated_binding")
-                return _Resolution("symbol", binding.value, "class_attribute")
+                return self._declaration(binding, "class_attribute")
             return _unknown("class_member_not_resolved")
+        if receiver.method == _UNPARSED_IMPORT:
+            return receiver
         return _unknown("dynamic_receiver")
 
     def block_attribute_writes(self, modules: list[_Module]):
         blocked = []
+        blocked_namespaces = set()
         for module in modules:
             for scope, attribute in module.attribute_writes:
                 receiver = self.expression(scope, attribute.value)
-                if receiver.kind == "symbol" and receiver.value in self.classes:
-                    blocked.append((self.classes[receiver.value], attribute.attr))
+                name = scope.runtime_name(attribute.attr)
+                if (
+                    receiver.kind in {"symbol", "class_receiver"}
+                    and receiver.value in self.classes
+                ):
+                    blocked.append((self.classes[receiver.value], name))
                 elif receiver.kind == "module":
-                    blocked.extend(
-                        (candidate.scope, attribute.attr)
-                        for candidate in self.modules.get(receiver.value, ())
-                    )
+                    target = self._import_target(receiver.value)
+                    if target.file is not None:
+                        blocked.append((self.modules[target.file].scope, name))
+                    else:
+                        blocked_namespaces.add((target, name))
         for scope, name in blocked:
             scope.blocked.add(name)
+        self.blocked_namespace_members.update(blocked_namespaces)
 
 
 class _Evidence(ast.NodeVisitor):
@@ -558,25 +692,22 @@ class _Evidence(ast.NodeVisitor):
     visit_GeneratorExp = _expression_scope
 
 
-def _module_names(file: str, src_layout: bool) -> tuple[str, str, str]:
+def _package_name(file: str, src_layout: bool) -> str:
     path = PurePosixPath(file)
     init = path.name == "__init__.py"
     parts = path.parts[:-1] if init else path.with_suffix("").parts
     if not all(part.isidentifier() for part in parts):
-        return "", "", ""
-    raw = ".".join(parts)
+        return ""
     if src_layout and len(parts) > 1 and parts[0] == "src":
         parts = parts[1:]
-    name = ".".join(parts)
-    return name, name if init else ".".join(parts[:-1]), raw
+    return ".".join(parts if init else parts[:-1])
 
 
 def analyze_python_symbols(snapshot: Snapshot) -> SymbolGraph:
     """Build a symbol graph from only the bytes supplied by this snapshot."""
     digest = hashlib.sha256(b"blastradius-python-symbols-v1\0")
     files: dict[str, str] = {}
-    modules: dict[str, list[_Module]] = defaultdict(list)
-    all_modules = []
+    modules = []
     src_layout = "src/__init__.py" not in snapshot.files
     for file in sorted(path for path in snapshot.files if path.endswith(".py")):
         digest.update(file.encode("utf-8", errors="surrogatepass") + b"\0")
@@ -589,8 +720,7 @@ def analyze_python_symbols(snapshot: Snapshot) -> SymbolGraph:
         digest.update(b"\1" + hashlib.sha256(source).digest())
         try:
             tree = ast.parse(source, filename=file)
-            name, package, raw = _module_names(file, src_layout)
-            module = _Module(file, package, tree)
+            module = _Module(file, _package_name(file, src_layout), tree)
             collect = _Collect(module)
             collect.visit(tree)
             collect.block_outer_mutations()
@@ -598,14 +728,12 @@ def analyze_python_symbols(snapshot: Snapshot) -> SymbolGraph:
             files[file] = "parse_error"
             continue
         files[file] = "parsed"
-        all_modules.append(module)
-        for alias in sorted({name, raw} - {""}):
-            modules[alias].append(module)
+        modules.append(module)
 
-    resolver = _Resolve(modules, all_modules)
-    resolver.block_attribute_writes(all_modules)
+    resolver = _Resolve(files, modules, src_layout)
+    resolver.block_attribute_writes(modules)
     sites = []
-    for module in all_modules:
+    for module in modules:
         evidence = _Evidence(module, resolver)
         evidence.visit(module.tree)
         sites.extend(evidence.sites)
@@ -613,6 +741,6 @@ def analyze_python_symbols(snapshot: Snapshot) -> SymbolGraph:
         "python",
         digest.hexdigest(),
         files,
-        tuple(decl for module in all_modules for decl in module.declarations),
+        tuple(decl for module in modules for decl in module.declarations),
         tuple(sites),
     )

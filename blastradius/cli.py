@@ -591,11 +591,14 @@ def _cmd_symbol_impact(args: argparse.Namespace) -> None:
     from blastradius.reporter import encode_agent_impact
     from blastradius.symbol_impact import indexed_symbol_impact
 
-    db_path = args.db
-    if db_path is None and args.file:
-        db_path = find_db(Path(args.file.replace("\\", "/")).parent)
     try:
         with Artifacts(Path.cwd()) as artifacts:
+            db_path = args.db
+            if db_path is None and args.file:
+                try:
+                    artifacts.find(".blastradius/index.db")
+                except FileNotFoundError:
+                    db_path = find_db(Path(args.file.replace("\\", "/")).parent)
             result = indexed_symbol_impact(
                 artifacts,
                 args.symbol,

@@ -847,12 +847,15 @@ Use the same selector and file with MCP `get_symbol_impact`.
 ```
 
 `NAME` accepts a short name, a qualified name such as `Validator.validate_token`,
-or the returned `target.id`. `--file` narrows the lookup. `--db` selects the SQLite
-artifact and corresponds to MCP `db_path`. A bare file path checks the repository
-root first, then the working directory, then tries a unique suffix match. Absolute
-paths and paths starting with `./` or `../` must match an indexed file exactly.
-MCP uses the server's repository context for paths relative to the working
-directory. By default the query searches every reachable indexed dependent.
+or the returned `target.id`. `--file` narrows the lookup within the selected
+repository. `--db` selects the SQLite artifact and corresponds to MCP `db_path`.
+Without it, the CLI uses the working directory’s default index, falling back to
+discovery from the file’s directory when no default exists. MCP uses its server
+repository context. A bare file path checks the repository root first, then the
+working directory, then tries a unique suffix match. Absolute paths and paths
+starting with `./` or `../` require an exact match. An exact indexed symlink keeps
+its own file ID. An unindexed alias can match an indexed target inside the
+selected repository. By default the query searches every reachable indexed dependent.
 `--max-depth` or MCP `max_depth` sets a positive hop limit.
 
 **Version 1 JSON.** `status` is `ok`, `ambiguous`, `not_found`, or `unavailable`.
@@ -864,6 +867,8 @@ run `blastradius analyze <repo>` to rebuild the symbol graph. A query against an
 older graph returns `symbol_graph_not_ready` and a rebuild hint. When the query
 identifies a file and a file result is available, an unavailable or missing symbol
 result can include `file_fallback` with a separately labeled file-impact score.
+Each database query uses the SQLite snapshot established by its first read for
+symbol results, file selection, and any fallback, even during reanalysis.
 
 **Counting and limits.** Each symbol connected by a resolved call or non-call
 reference counts once at its shortest distance. The score is `direct + 0.5 ×
@@ -882,13 +887,18 @@ as lower bounds. Totals and omissions in that case describe discovered nodes.
 **Coverage.** The Python resolver recognizes declarations, same-file and
 cross-file direct calls, explicit import aliases, class-qualified methods, and
 non-call references such as passing an indexed function as a callback. Qualified
-submodule references use direct import evidence. Definition headers contribute
+submodule references use direct import evidence for the branch being accessed.
+Direct private class lookups use Python name mangling. Declaration IDs retain the
+source spelling. The resolver accounts for members rebound through built-in
+classmethod receivers or on namespace packages. Definition headers contribute
 dependencies to their declaration. Directly resolved signature annotations count
 as static references, including calls written in annotations. The resolver respects
 lexical shadowing and skips strings and comments. Module-level
 evidence is visible separately from symbol counts. `target_uncertainty` shows
-inferred sites for the selected declaration. The coverage summary also includes
-unresolved calls, including calls through instance
+inferred sites for the selected declaration, including calls through shadowed
+`staticmethod` and `classmethod` decorators. The coverage summary identifies
+calls blocked by an unparsed or unreadable import with `unparsed_import`.
+It also includes unresolved calls through instance
 receivers, `getattr`, mutable or conditional bindings, uncertain imports, and
 unsupported expression scopes such as comprehensions. Re-exports and wildcard
 imports are outside the supported resolution subset. Static evidence shows a

@@ -15,6 +15,8 @@ import re
 import sqlite3
 import struct
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +26,7 @@ from blastradius.symbol_graph import Declaration, Site, SourceRange, SymbolGraph
 SCHEMA_VERSION = "5"
 FULL_INDEX_SNAPSHOT_VERSION = "5"
 SYMBOL_GRAPH_GENERATION_KEY = "symbol_graph_generation"
-SYMBOL_GRAPH_REVISION = "2"
+SYMBOL_GRAPH_REVISION = "4"
 
 
 @dataclass(frozen=True)
@@ -384,10 +386,19 @@ class Store:
             self.set_meta("symbol_graph_published", generation)
         return True
 
-    def read_symbol_graph(self) -> SymbolGraph | None:
-        """Read readiness and all graph rows from one SQLite snapshot."""
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Pin a SQLite snapshot without ending an enclosing transaction."""
+        if self._conn.in_transaction:
+            yield
+            return
         with self._conn:
             self._conn.execute("BEGIN")
+            yield
+
+    def read_symbol_graph(self) -> SymbolGraph | None:
+        """Read readiness and all graph rows from one SQLite snapshot."""
+        with self.read_snapshot():
             generation = self.get_meta(SYMBOL_GRAPH_GENERATION_KEY)
             if generation is None or generation != self.get_meta("symbol_graph_published"):
                 return None
@@ -427,8 +438,7 @@ class Store:
 
     def current_file_graph(self) -> dict:
         """Read the current file graph for fallback from this same database."""
-        with self._conn:
-            self._conn.execute("BEGIN")
+        with self.read_snapshot():
             nodes = [
                 {"id": row[0], "type": row[1]} for row in self._conn.execute(
                     "SELECT path, node_type FROM files WHERE active = 1"

@@ -563,7 +563,15 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
         "def caller(cb=validate): validate()\n"
         "def consumer(): caller()\n", encoding="utf-8"
     )
-    (selected / "other.py").write_text("def validate(): pass\n", encoding="utf-8")
+    (selected / "other.py").write_text(
+        "def validate(): pass\n"
+        "def staticmethod(fn): return validate\n"
+        "class Decorated:\n"
+        "    @staticmethod\n"
+        "    def target(): pass\n"
+        "def invoke(): Decorated.target()\n",
+        encoding="utf-8",
+    )
     build(str(selected))
     db = str(db_path_for(selected))
 
@@ -578,13 +586,14 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
             ("validate", [], "ambiguous"),
             ("validate", ["--file", "auth.py", "--max-depth", "1"], "ok"),
             ("validate", ["--file", "../selected/auth.py", "--max-depth", "1"], "ok"),
+            ("Decorated.target", [], "ok"),
             ("absent", ["--file", "auth.py"], "not_found"),
             ("validate", ["--file", "auth.py"], "unavailable"),
         ]:
             if expected == "unavailable":
                 with closing(sqlite3.connect(db)) as connection, connection:
                     connection.execute(
-                        "DELETE FROM index_meta WHERE key = 'symbol_graph_revision'"
+                        "UPDATE index_meta SET value = '2' WHERE key = 'symbol_graph_revision'"
                     )
             args = {"symbol": selector, "db_path": db}
             if "--file" in flags:
@@ -604,7 +613,10 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
             result = payload(response)
             assert result["status"] == expected
             assert response["result"]["content"][0]["text"] + "\n" == cli.stdout
-            if expected == "ok":
+            if selector == "Decorated.target":
+                assert result["blast_score"] == 0
+                assert result["target_uncertainty"]["items"][0]["resolution"] == "inferred"
+            elif expected == "ok":
                 assert result["target"]["id"] == "auth.py::validate"
                 assert result["direct"]["total"] == 1
                 assert result["direct"]["items"][0]["evidence"]["total"] == 2
@@ -616,6 +628,50 @@ def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
                 if expected == "unavailable":
                     assert result["reason"] == "symbol_graph_not_ready"
                     assert "blastradius analyze" in result["hint"]
+
+
+def test_symbol_file_selector_keeps_default_index_with_nested_repository(tmp_path):
+    from blastradius.index import build, db_path_for
+
+    root = tmp_path / "outer"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "auth.py"
+    source.write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(root))
+    build(str(nested))
+    with launch(tmp_path, "--repo", root) as client:
+        client.version = "2026-07-28"
+
+        def query(file, db=None):
+            arguments = {"symbol": "validate", "file_path": file}
+            flags = [] if db is None else ["--db", str(db)]
+            if db is not None:
+                arguments["db_path"] = str(db)
+            cli = subprocess.run(
+                [sys.executable, "-m", "blastradius.cli", "symbol-impact", "validate",
+                 "--file", file, *flags],
+                cwd=root, env={**environment(), "PYTHONPATH": str(ROOT)},
+                capture_output=True, encoding="utf-8", timeout=15, check=True,
+            )
+            response = client.call_tool("get_symbol_impact", arguments)
+            assert response["result"]["content"][0]["text"] + "\n" == cli.stdout
+            return payload(response)
+
+        for selector in ("nested/auth.py", "./nested/auth.py", str(source)):
+            assert query(selector)["target"]["id"] == "nested/auth.py::validate"
+        assert query(str(source), db_path_for(nested))["target"]["id"] == "auth.py::validate"
+        missing = query(str(source), nested / "absent.db")
+        assert missing["reason"] == "database_missing"
+        assert "file_fallback" not in missing
+
+        with closing(sqlite3.connect(db_path_for(root))) as connection, connection:
+            connection.execute(
+                "UPDATE index_meta SET value = '3' WHERE key = 'symbol_graph_revision'"
+            )
+        stale = query("nested/auth.py")
+        assert stale["reason"] == "symbol_graph_not_ready"
+        assert stale["file_fallback"]["result"]["target"] == {"id": "nested/auth.py"}
 
 
 def test_modern_discovery_and_every_advertised_revision(tmp_path):

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 from pathlib import Path
 
@@ -40,13 +41,34 @@ def _resolve_file(
     if not exact_only and clean in paths:
         return clean
 
-    absolute = (base / path).resolve()
-    root = repository.resolve()
-    if absolute.is_relative_to(root):
-        candidate = absolute.relative_to(root).as_posix()
+    supplied = base / path
+    lexical = Path(os.path.abspath(supplied))
+    root = Path(os.path.abspath(repository))
+    candidate = _exact_relative_file(lexical, root, paths)
+    if candidate is not None:
+        return candidate
+
+    try:
+        root = root.resolve()
+        # A directory alias can lead to a file symlink with its own indexed ID.
+        candidate = _exact_relative_file(
+            supplied.parent.resolve() / supplied.name, root, paths
+        )
+        if candidate is None:
+            candidate = _exact_relative_file(supplied.resolve(), root, paths)
+        if candidate is not None:
+            return candidate
+    except (OSError, RuntimeError):
+        pass
+    return None if exact_only else resolve_file_id(clean, paths, repository)
+
+
+def _exact_relative_file(path: Path, root: Path, paths: set[str]) -> str | None:
+    if path.is_relative_to(root):
+        candidate = path.relative_to(root).as_posix()
         if candidate in paths:
             return candidate
-    return None if exact_only else resolve_file_id(clean, paths, repository)
+    return None
 
 
 def _file_fallback(data: dict, file: str) -> dict | None:
@@ -111,36 +133,43 @@ def indexed_symbol_impact(
             artifacts, file_path, indexed_id=indexed_id, explicit=db_path is not None
         )
 
-    graph = store.read_symbol_graph()
-    file_id = None
-    if file_path is not None:
-        repository = Path(store.get_meta("repo_root") or artifacts.base)
-        if database.parent.name == ".blastradius":
-            repository = database.parent.parent
-        elif not repository.is_absolute():
-            repository = artifacts.base
-        paths = store.current_file_paths()
-        if graph is not None:
-            paths.update(graph.files)
-        file_id = _resolve_file(
-            file_path, paths, repository, artifacts.base, indexed_id=indexed_id
-        )
+    with store.read_snapshot():
+        graph = store.read_symbol_graph()
+        file_id = None
+        if file_path is not None:
+            repository = Path(store.get_meta("repo_root") or artifacts.base)
+            if database.parent.name == ".blastradius":
+                repository = database.parent.parent
+            elif not repository.is_absolute():
+                repository = artifacts.base
+            paths = store.current_file_paths()
+            if graph is not None:
+                paths.update(graph.files)
+            file_id = _resolve_file(
+                file_path, paths, repository, artifacts.base, indexed_id=indexed_id
+            )
 
-    if graph is None:
-        result = _unavailable("symbol_graph_not_ready")
-        result["hint"] = "Run blastradius analyze <repo> to refresh the symbol graph."
-    elif file_path is not None and Path(file_id or file_path).suffix.lower() != ".py":
-        result = _unavailable("unsupported_language", graph)
-        result["supported_languages"] = [graph.language]
-    elif file_path is not None and file_id not in graph.files:
-        result = _unavailable("file_not_indexed", graph)
-    elif file_id in graph.files and graph.files[file_id] != "parsed":
-        result = _unavailable(graph.files[file_id], graph)
-    else:
-        result = query_symbol_graph(graph, symbol, file=file_id, max_depth=max_depth)
+        if graph is None:
+            result = _unavailable("symbol_graph_not_ready")
+            result["hint"] = (
+                "Run blastradius analyze <repo> to refresh the symbol graph."
+            )
+        elif (
+            file_path is not None and Path(file_id or file_path).suffix.lower() != ".py"
+        ):
+            result = _unavailable("unsupported_language", graph)
+            result["supported_languages"] = [graph.language]
+        elif file_path is not None and file_id not in graph.files:
+            result = _unavailable("file_not_indexed", graph)
+        elif file_id in graph.files and graph.files[file_id] != "parsed":
+            result = _unavailable(graph.files[file_id], graph)
+        else:
+            result = query_symbol_graph(
+                graph, symbol, file=file_id, max_depth=max_depth
+            )
 
-    if result["status"] in {"unavailable", "not_found"} and file_id is not None:
-        fallback = _file_fallback(store.current_file_graph(), file_id)
-        if fallback is not None:
-            result["file_fallback"] = fallback
+        if result["status"] in {"unavailable", "not_found"} and file_id is not None:
+            fallback = _file_fallback(store.current_file_graph(), file_id)
+            if fallback is not None:
+                result["file_fallback"] = fallback
     return result

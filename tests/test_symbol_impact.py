@@ -303,6 +303,284 @@ def test_definition_headers_use_outer_bindings_and_own_their_evidence():
     )
 
 
+def test_unparsed_import_candidates_block_resolution():
+    sources = {
+        "bad/__init__.py": b"def :\n",
+        "bad/child.py": b"def target(): pass\n",
+        "hidden.py": b"def :\n",
+        "hidden/child.py": b"def target(): pass\n",
+        "unreadable.py": b"",
+        "unreadable/child.py": b"def target(): pass\n",
+        "regular.py": b"def :\n",
+        "regular/__init__.py": b"def member(): pass\n",
+        "regular/child.py": b"def target(): pass\n",
+        "regular/member.py": b"def :\n",
+        "namespace/child.py": b"def target(): pass\n",
+        "rooted/__init__.py": b"",
+        "src/rooted/child.py": b"def target(): pass\n",
+        "calls.py": (
+            b"import bad.child\n"
+            b"from hidden.child import target as hidden_target\n"
+            b"import unreadable.child as unavailable\n"
+            b"from regular import child\n"
+            b"from namespace.child import target as namespace_target\n"
+            b"from rooted.child import target as misplaced\n"
+            b"def invoke():\n"
+            b"    bad.child.target()\n"
+            b"    hidden_target()\n"
+            b"    unavailable.target()\n"
+            b"    child.target()\n"
+            b"    namespace_target()\n"
+            b"    misplaced()\n"
+            b"from regular import member\n"
+            b"def direct_member(): member()\n"
+        ),
+    }
+
+    def read(file):
+        if file == "unreadable.py":
+            raise OSError("read failed")
+        return sources[file]
+
+    graph = analyze_python_symbols(Snapshot(sources, read))
+    calls = {
+        site.range.start_line: site for site in graph.sites if site.file == "calls.py"
+    }
+    for line in (8, 9, 10):
+        assert (calls[line].resolution, calls[line].method, calls[line].target) == (
+            "unresolved",
+            "unparsed_import",
+            None,
+        )
+    assert calls[11].target == "regular/child.py::target"
+    assert calls[12].target == "namespace/child.py::target"
+    assert calls[13].resolution == "unresolved"
+    assert calls[15].target == "regular/__init__.py::member"
+    assert graph.files["bad/__init__.py"] == "parse_error"
+    assert graph.files["unreadable.py"] == "unreadable"
+
+
+@pytest.mark.parametrize("decorator", ["staticmethod", "classmethod"])
+def test_method_decorator_resolution_checks_the_binding_at_its_site(decorator):
+    graph = analyze(
+        {
+            "api.py": (
+                "class Builtin:\n"
+                f"    @{decorator}\n"
+                "    def target(first=None): pass\n"
+                "def replacement(fn=None): pass\n"
+                "class ClassShadow:\n"
+                f"    {decorator} = replacement\n"
+                f"    @{decorator}\n"
+                "    def target(first=None): pass\n"
+                f"def {decorator}(fn): return replacement\n"
+                "class ModuleShadow:\n"
+                f"    @{decorator}\n"
+                "    def target(first=None): pass\n"
+                "def invoke():\n"
+                "    Builtin.target()\n"
+                "    ClassShadow.target()\n"
+                "    ModuleShadow.target()\n"
+            )
+        }
+    )
+    for name, resolution in (
+        ("Builtin", "resolved"),
+        ("ClassShadow", "inferred"),
+        ("ModuleShadow", "inferred"),
+    ):
+        target = f"api.py::{name}.target"
+        assert {
+            site.resolution
+            for site in graph.sites
+            if site.kind == "call" and site.target == target
+        } == {resolution}
+        assert query_symbol_graph(graph, target)["blast_score"] == (
+            resolution == "resolved"
+        )
+
+
+def test_class_header_fallback_distinguishes_globals_from_closures():
+    graph = analyze(
+        {
+            "api.py": (
+                "def target(): pass\n"
+                "class Config:\n"
+                "    def target(self, callback=target): pass\n"
+                "def outer():\n"
+                "    def target(): pass\n"
+                "    class Local:\n"
+                "        def target(self, callback=target): pass\n"
+                "    class Closure:\n"
+                "        def method(self, callback=target): pass\n"
+            )
+        }
+    )
+    assert {
+        item["id"]
+        for item in query_symbol_graph(graph, "api.py::target")["direct"]["items"]
+    } == {
+        "api.py::Config.target",
+        "api.py::outer.Local.target",
+    }
+    assert [
+        item["id"]
+        for item in query_symbol_graph(graph, "api.py::outer.target")["direct"]["items"]
+    ] == ["api.py::outer.Closure.method"]
+
+
+def test_private_class_members_use_the_lexical_class_runtime_name():
+    graph = analyze(
+        {
+            "api.py": (
+                "class Validator:\n"
+                "    @staticmethod\n"
+                "    def __private(): pass\n"
+                "    def inside(self, cb=__private):\n"
+                "        def nested(): Validator.__private()\n"
+                "        Validator.__private()\n"
+                "    class Inner:\n"
+                "        def cross(self): Validator.__private()\n"
+                "    class __Base: pass\n"
+                "    class Header(__Base): pass\n"
+                "def wrong(): Validator.__private()\n"
+                "def right(): Validator._Validator__private()\n"
+                "class Collision:\n"
+                "    def __private(self): pass\n"
+                "    def _Collision__private(self): pass\n"
+                "    def ambiguous(self): Collision.__private(self)\n"
+                "class ___:\n"
+                "    def __plain(self): pass\n"
+                "def unmangled(value): ___.__plain(value)\n"
+            ),
+        }
+    )
+    target = "api.py::Validator.__private"
+    assert {
+        (site.source, site.kind)
+        for site in graph.sites
+        if site.target == target and site.resolution == "resolved"
+    } == {
+        ("api.py::Validator.inside", "reference"),
+        ("api.py::Validator.inside", "call"),
+        ("api.py::Validator.inside.nested", "call"),
+        ("api.py::right", "call"),
+    }
+    assert any(
+        site.source == "api.py::Validator.Header"
+        and site.target == "api.py::Validator.__Base"
+        and site.resolution == "resolved"
+        for site in graph.sites
+    )
+    assert any(
+        site.target == "api.py::___.__plain" and site.resolution == "resolved"
+        for site in graph.sites
+    )
+    assert not any(
+        site.target
+        and site.target.startswith("api.py::Collision.")
+        and site.resolution == "resolved"
+        for site in graph.sites
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation", ["cls.__check = staticmethod(replacement)", "del cls.__check"]
+)
+def test_classmethod_writes_invalidate_members_but_instance_writes_do_not(mutation):
+    graph = analyze(
+        {
+            "api.py": (
+                "def replacement(): pass\n"
+                "class Validator:\n"
+                "    @staticmethod\n"
+                "    def __check(): pass\n"
+                "    def regular(self): pass\n"
+                "    @classmethod\n"
+                "    def replace(cls):\n"
+                f"        {mutation}\n"
+                "        cls.regular()\n"
+                "    def instance_only(self): del self.regular\n"
+                "def use():\n"
+                "    Validator.replace()\n"
+                "    Validator._Validator__check()\n"
+                "    Validator.regular(None)\n"
+            ),
+        }
+    )
+    assert query_symbol_graph(graph, "Validator.__check")["blast_score"] == 0
+    regular = query_symbol_graph(graph, "Validator.regular")
+    assert regular["blast_score"] == 1
+    assert (
+        regular["target_uncertainty"]["items"][0]["source"]
+        == "api.py::Validator.replace"
+    )
+
+
+@pytest.mark.parametrize("mutation", ["src.ns.child = replacement", "del src.ns.child"])
+def test_namespace_package_writes_invalidate_the_rebound_child(mutation):
+    graph = analyze(
+        {
+            "src/ns/child.py": "def run(): pass\n",
+            "src/ns/sibling.py": "def run(): pass\n",
+            "calls.py": (
+                "import src.ns.child\n"
+                "import ns.child\n"
+                "import ns.sibling\n"
+                "def replacement(): pass\n"
+                f"{mutation}\n"
+                "def use():\n"
+                "    ns.child.run()\n"
+                "    ns.sibling.run()\n"
+            ),
+        }
+    )
+    assert query_symbol_graph(graph, "src/ns/child.py::run")["blast_score"] == 0
+    assert query_symbol_graph(graph, "src/ns/sibling.py::run")["blast_score"] == 1
+
+
+def test_dotted_import_failures_apply_only_to_the_selected_branch():
+    graph = analyze(
+        {
+            "pkg/good.py": "def run(): pass\n",
+            "pkg/broken.py": "def :\n",
+            "pkg/left/__init__.py": "def run(): pass\n",
+            "pkg/left/broken.py": "def :\n",
+            "pkg/sub/good.py": "def run(): pass\n",
+            "pkg/sub/broken.py": "def :\n",
+            "calls.py": (
+                "import pkg.unindexed\n"
+                "import pkg.broken\n"
+                "import pkg.good\n"
+                "import pkg.left.broken\n"
+                "import pkg.sub.broken\n"
+                "import pkg.sub.good\n"
+                "def use():\n"
+                "    pkg.good.run()\n"
+                "    pkg.broken.run()\n"
+                "    pkg.left.run()\n"
+                "    pkg.sub.good.run()\n"
+                "    pkg.unindexed.run()\n"
+                "def local():\n"
+                "    import pkg.broken\n"
+                "    pkg.good.run()\n"
+                "    import pkg.good\n"
+                "    pkg.good.run()\n"
+            ),
+        }
+    )
+    calls = {site.range.start_line: site for site in graph.sites if site.kind == "call"}
+    assert {line for line, call in calls.items() if call.resolution == "resolved"} == {
+        8,
+        11,
+        17,
+    }
+    assert calls[8].target == calls[17].target == "pkg/good.py::run"
+    assert calls[11].target == "pkg/sub/good.py::run"
+    assert calls[9].method == calls[10].method == "unparsed_import"
+    assert calls[12].method != "unparsed_import"
+
+
 def test_source_snapshot_isolation_and_coverage(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "auth.py").write_text("def different(): pass\n", encoding="utf-8")
@@ -572,11 +850,53 @@ def test_cli_symbol_file_exact_paths_before_suffixes(tmp_path, monkeypatch, caps
             indexed_symbol_impact(artifacts, "validate", file_path="login.py")
 
 
+def test_exact_indexed_symlinks_and_canonical_fallback(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "auth.py"
+    target.write_text("def validate(): pass\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def validate(): pass\n", encoding="utf-8")
+    alias = repo / "indexed_alias.py"
+    directory_alias = tmp_path / "repo_alias"
+    try:
+        alias.symlink_to(target.name)
+        directory_alias.symlink_to(repo, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable: {exc}")
+    build(str(repo))
+    (repo / "new_alias.py").symlink_to(target.name)
+    (repo / "outside_alias.py").symlink_to(outside)
+    with Artifacts(repo) as artifacts:
+        for selector, file in (
+            ("indexed_alias.py", "indexed_alias.py"),
+            ("./indexed_alias.py", "indexed_alias.py"),
+            (str(alias), "indexed_alias.py"),
+            (str(directory_alias / alias.name), "indexed_alias.py"),
+            ("./new_alias.py", "auth.py"),
+        ):
+            result = indexed_symbol_impact(artifacts, "validate", file_path=selector)
+            assert result["target"]["id"] == f"{file}::validate"
+        result = indexed_symbol_impact(
+            artifacts, "validate", file_path="./outside_alias.py"
+        )
+        assert result["reason"] == "file_not_indexed"
+        assert "file_fallback" not in result
+        alias.unlink()
+        alias.symlink_to(outside)
+        result = indexed_symbol_impact(
+            artifacts, "validate", file_path="./indexed_alias.py"
+        )
+        assert result["target"]["id"] == "indexed_alias.py::validate"
+
+
 def test_older_symbol_graph_requires_reanalysis(tmp_path):
     (tmp_path / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
     build(str(tmp_path))
     with closing(sqlite3.connect(db_path_for(tmp_path))) as connection, connection:
-        connection.execute("DELETE FROM index_meta WHERE key = 'symbol_graph_revision'")
+        connection.execute(
+            "UPDATE index_meta SET value = '3' WHERE key = 'symbol_graph_revision'"
+        )
 
     with Artifacts(tmp_path) as artifacts:
         old = indexed_symbol_impact(artifacts, "auth.py::validate")
@@ -589,6 +909,51 @@ def test_older_symbol_graph_requires_reanalysis(tmp_path):
     build(str(tmp_path))
     with Artifacts(tmp_path) as artifacts:
         assert indexed_symbol_impact(artifacts, "auth.py::validate")["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("symbol", "pending"),
+    [("validate", False), ("absent", False), ("absent", True)],
+)
+def test_symbol_query_uses_one_snapshot_during_publication(
+    tmp_path, monkeypatch, symbol, pending
+):
+    old_path = tmp_path / "old/auth.py"
+    new_path = tmp_path / "new/auth.py"
+    old_path.parent.mkdir()
+    new_path.parent.mkdir()
+    old_path.write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(tmp_path))
+    if pending:
+        with closing(Store(db_path_for(tmp_path))) as store, store._conn:
+            store.set_meta(SYMBOL_GRAPH_GENERATION_KEY, "pending")
+    get_meta = Store.get_meta
+    published = False
+
+    def publish_after_first_read(store, key):
+        nonlocal published
+        value = get_meta(store, key)
+        if key == SYMBOL_GRAPH_GENERATION_KEY and not published:
+            published = True
+            old_path.rename(new_path)
+            build(str(tmp_path))
+        return value
+
+    monkeypatch.setattr(Store, "get_meta", publish_after_first_read)
+    with Artifacts(tmp_path) as artifacts:
+        first = indexed_symbol_impact(artifacts, symbol, file_path="auth.py")
+    with Artifacts(tmp_path) as artifacts:
+        second = indexed_symbol_impact(artifacts, symbol, file_path="auth.py")
+    assert published
+    for result, file, in_progress in (
+        (first, "old/auth.py", pending),
+        (second, "new/auth.py", False),
+    ):
+        if symbol == "validate":
+            assert result["target"]["id"] == f"{file}::validate"
+        else:
+            assert result["status"] == ("unavailable" if in_progress else "not_found")
+            assert result["file_fallback"]["result"]["target"] == {"id": file}
 
 
 def test_failed_refresh_keeps_the_file_fallback(tmp_path, monkeypatch):
