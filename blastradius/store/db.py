@@ -15,12 +15,18 @@ import re
 import sqlite3
 import struct
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = "4"
+from blastradius.symbol_graph import Declaration, Site, SourceRange, SymbolGraph
+
+SCHEMA_VERSION = "5"
 FULL_INDEX_SNAPSHOT_VERSION = "5"
+SYMBOL_GRAPH_GENERATION_KEY = "symbol_graph_generation"
+SYMBOL_GRAPH_REVISION = "6"
 
 
 @dataclass(frozen=True)
@@ -156,6 +162,34 @@ CREATE TABLE IF NOT EXISTS commit_snapshots (
     commit_hash TEXT PRIMARY KEY,
     snapshot_id TEXT NOT NULL REFERENCES graph_snapshots(id)
 );
+
+CREATE TABLE IF NOT EXISTS symbol_graph_files (
+    path TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS symbol_graph_declarations (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL REFERENCES symbol_graph_files(path),
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    start_column INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    end_column INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS symbol_graph_sites (
+    path TEXT NOT NULL REFERENCES symbol_graph_files(path),
+    start_line INTEGER NOT NULL,
+    start_column INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    end_column INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    resolution TEXT NOT NULL,
+    method TEXT NOT NULL,
+    source TEXT REFERENCES symbol_graph_declarations(id),
+    target TEXT REFERENCES symbol_graph_declarations(id)
+);
 """
 
 # FTS is created separately because executescript cannot mix DDL and virtual tables
@@ -271,6 +305,11 @@ class Store:
             # Additive snapshot tables were created by _DDL. Existing lifetime
             # metadata cannot reconstruct removals/reintroductions; do not infer it.
             self.set_meta("schema_version", "4")
+            v = "4"
+        if v == "4":
+            # The additive symbol graph tables start out unavailable. Old
+            # short-name symbols are insufficient to populate them.
+            self.set_meta("schema_version", "5")
         self._conn.commit()
 
     def _maybe_load_vec(self) -> None:
@@ -303,6 +342,117 @@ class Store:
             "INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)",
             (key, value),
         )
+
+    def publish_symbol_graph(self, generation: str, graph: SymbolGraph) -> bool:
+        """Replace the graph atomically if this analysis is still current."""
+        with self._conn:
+            current = self._conn.execute(
+                "UPDATE index_meta SET value = value WHERE key = ? AND value = ?",
+                (SYMBOL_GRAPH_GENERATION_KEY, generation),
+            )
+            if not current.rowcount:
+                return False
+            self._conn.execute("DELETE FROM symbol_graph_sites")
+            self._conn.execute("DELETE FROM symbol_graph_declarations")
+            self._conn.execute("DELETE FROM symbol_graph_files")
+            self._conn.executemany(
+                "INSERT INTO symbol_graph_files VALUES (?, ?)", graph.files.items()
+            )
+            self._conn.executemany(
+                "INSERT INTO symbol_graph_declarations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    (
+                        decl.id, decl.file, decl.name, decl.qualified_name, decl.kind,
+                        decl.range.start_line, decl.range.start_column,
+                        decl.range.end_line, decl.range.end_column,
+                    )
+                    for decl in graph.declarations
+                ),
+            )
+            self._conn.executemany(
+                "INSERT INTO symbol_graph_sites VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    (
+                        site.file, site.range.start_line, site.range.start_column,
+                        site.range.end_line, site.range.end_column, site.kind,
+                        site.resolution, site.method, site.source, site.target,
+                    )
+                    for site in graph.sites
+                ),
+            )
+            self.set_meta("symbol_graph_snapshot", graph.snapshot_id)
+            self.set_meta("symbol_graph_language", graph.language)
+            self.set_meta("symbol_graph_revision", SYMBOL_GRAPH_REVISION)
+            self.set_meta("symbol_graph_published", generation)
+        return True
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Pin a SQLite snapshot without ending an enclosing transaction."""
+        if self._conn.in_transaction:
+            yield
+            return
+        with self._conn:
+            self._conn.execute("BEGIN")
+            yield
+
+    def read_symbol_graph(self) -> SymbolGraph | None:
+        """Read readiness and all graph rows from one SQLite snapshot."""
+        with self.read_snapshot():
+            generation = self.get_meta(SYMBOL_GRAPH_GENERATION_KEY)
+            if generation is None or generation != self.get_meta("symbol_graph_published"):
+                return None
+            if self.get_meta("symbol_graph_revision") != SYMBOL_GRAPH_REVISION:
+                return None
+            snapshot = self.get_meta("symbol_graph_snapshot")
+            language = self.get_meta("symbol_graph_language")
+            if snapshot is None or language is None:
+                return None
+            files = dict(self._conn.execute(
+                "SELECT path, status FROM symbol_graph_files"
+            ).fetchall())
+            declarations = tuple(
+                Declaration(*row[:5], SourceRange(*row[5:]))
+                for row in self._conn.execute(
+                    """SELECT id, path, name, qualified_name, kind,
+                              start_line, start_column, end_line, end_column
+                       FROM symbol_graph_declarations"""
+                )
+            )
+            sites = tuple(
+                Site(row[0], SourceRange(*row[1:5]), *row[5:])
+                for row in self._conn.execute(
+                    """SELECT path, start_line, start_column, end_line, end_column,
+                              kind, resolution, method, source, target
+                       FROM symbol_graph_sites"""
+                )
+            )
+        return SymbolGraph(language, snapshot, files, declarations, sites)
+
+    def current_file_paths(self) -> set[str]:
+        return {
+            row[0] for row in self._conn.execute(
+                "SELECT path FROM files WHERE active = 1 AND node_type IS NOT 'import'"
+            )
+        }
+
+    def current_file_graph(self) -> dict:
+        """Read the current file graph for fallback from this same database."""
+        with self.read_snapshot():
+            nodes = [
+                {"id": row[0], "type": row[1]} for row in self._conn.execute(
+                    "SELECT path, node_type FROM files WHERE active = 1"
+                )
+            ]
+            links = [
+                {"source": row[0], "target": row[1]} for row in self._conn.execute(
+                    """SELECT source.path, target.path
+                       FROM edges e JOIN files source ON source.id = e.source_file_id
+                       JOIN files target ON target.id = e.target_file_id
+                       WHERE e.active = 1 AND source.active = 1 AND target.active = 1"""
+                )
+            ]
+        return {"nodes": nodes, "links": links}
 
     # ── sync ──────────────────────────────────────────────────────────────────
 

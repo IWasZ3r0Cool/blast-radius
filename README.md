@@ -14,9 +14,10 @@ Point it at any project — Python, JavaScript/TypeScript, Go, Ruby, Rust, Java,
 - A `blastradius.json` dependency index written directly into your repo (preserved for backward compatibility)
 - Per-file blast-radius scores (how many files break if this one changes), including **historical as-of queries**
 - A `symbolindex.json` symbol map so AI can find any function/class without scanning every file
+- Python symbol impact with SQLite-backed call and reference evidence for agents
 - **Hybrid semantic search** over symbols: natural-language queries fused with keyword + graph expansion
 - **Git history backfill** — temporal graph from commit history without touching the working tree
-- Ten ways to consume the data: CLI, markdown report, MCP server (10 tools), pre-commit hook, CLAUDE.md injection
+- Ways to consume the data include CLI, markdown reports, an MCP server (11 tools), pre-commit hooks, and CLAUDE.md injection
 - An interactive visualization UI (2D/3D graphs, dependency matrix, treemap)
 
 No project build step or npm required. SQLite is stdlib; the default installation
@@ -671,6 +672,7 @@ responses; an already-running synchronous write finishes safely, without rollbac
 |------|-------------|
 | `analyze_repo` | Build or refresh the dependency index |
 | `get_impact` | Blast-radius report for a file |
+| `get_symbol_impact` | Versioned Python symbol impact with dependency paths and source evidence |
 | `get_dependencies` | imports + imported-by for a file |
 | `get_high_blast_files` | All files above a blast score threshold |
 | `build_symbol_index` | Build or refresh the symbol index |
@@ -824,6 +826,98 @@ Symbol-level blast radius: lib/db/schema.ts
 
 ---
 
+### `blastradius symbol-impact`
+
+```bash
+blastradius symbol-impact NAME [--file PATH] [--db PATH] [--max-depth N]
+```
+
+Use this before editing a Python declaration. For example, after indexing the
+repository, ask which symbols depend on `Validator.validate_token`.
+
+```bash
+blastradius analyze .
+blastradius symbol-impact Validator.validate_token --file src/auth.py
+```
+
+Use the same selector and file with MCP `get_symbol_impact`.
+
+```json
+{"symbol":"Validator.validate_token","file_path":"src/auth.py"}
+```
+
+`NAME` accepts a short name, a qualified name such as `Validator.validate_token`,
+or the returned `target.id`. `--file` narrows the lookup within the selected
+repository. `--db` selects the SQLite artifact and corresponds to MCP `db_path`.
+Without it, the CLI uses the working directory’s default index, falling back to
+discovery from the file’s directory when no default exists. MCP uses its server
+repository context. A bare file path checks the repository root, including
+symlink aliases, before checking the working directory. If neither matches, it
+tries a unique suffix match. Absolute paths and paths
+starting with `./` or containing a `..` component require an exact match.
+For `..`, directory symlinks are resolved before parent traversal. An exact
+indexed symlink keeps its own file ID. An unindexed alias can match an indexed
+target inside the selected repository. By default the query searches every
+reachable indexed dependent.
+`--max-depth` or MCP `max_depth` sets a positive hop limit.
+
+**Version 1 JSON.** `status` is `ok`, `ambiguous`, `not_found`, or `unavailable`.
+Ambiguous names return `candidates` with IDs, paths, and declaration ranges.
+Source ranges use one-based lines and zero-based UTF-8 byte columns, with an
+exclusive end column. `index_scope` identifies the analyzed snapshot and marks
+worktree freshness as `unchecked`. After an upgrade that changes symbol extraction,
+run `blastradius analyze <repo>` to rebuild the symbol graph. A query against an
+older graph returns `symbol_graph_not_ready` and a rebuild hint. When the query
+identifies a file and a file result is available, an unavailable or missing symbol
+result can include `file_fallback` with a separately labeled file-impact score.
+Each database query uses the SQLite snapshot established by its first read for
+symbol results, file selection, and any fallback, even during reanalysis.
+
+**Counting and limits.** Each symbol connected by a resolved call or non-call
+reference counts once at its shortest distance. The score is `direct + 0.5 ×
+transitive`. Recursive edges never count the target itself. Direct results sort
+by symbol ID. Transitive results sort by hop count, then ID, and paths use the
+lexically first shortest route from the target to the dependent. Evidence on a
+transitive item describes the last edge in that route.
+
+Each dependent list, candidate list, and set of coverage examples shows up to 20
+items. Each displayed dependent shows up to three evidence sites. The response
+includes `total` and `omitted` counts for each group. A path exceeding 20 hops
+shows two segments, `hop_count`, and `omitted_hops`. If a traversal cutoff leaves
+reachable dependents unexplored, `traversal` marks the transitive total and score
+as lower bounds. Totals and omissions in that case describe discovered nodes.
+
+**Coverage.** The Python resolver recognizes declarations, same-file and
+cross-file direct calls, explicit import aliases, class-qualified methods, and
+non-call references such as passing an indexed function as a callback. Qualified
+submodule references use direct import evidence for the branch being accessed.
+Direct private class lookups use Python name mangling. Declaration IDs retain the
+source spelling. The resolver accounts for members rebound through built-in
+classmethod receivers or on namespace packages. Definition headers contribute
+dependencies to their declaration. Directly resolved signature annotations count
+as static references, including calls written in annotations. The resolver respects
+lexical shadowing and skips strings and comments. Module-level
+evidence is visible separately from symbol counts. `target_uncertainty` shows
+inferred sites for the selected declaration, including calls through shadowed
+`staticmethod` and `classmethod` decorators. The coverage summary identifies
+calls blocked by an unparsed or unreadable import with `unparsed_import`.
+It also includes unresolved calls through instance
+receivers, `getattr`, mutable or conditional bindings, uncertain imports, and
+unsupported expression scopes such as comprehensions. Re-exports and wildcard
+imports are outside the supported resolution subset. Generic type aliases are
+reported as `unsupported_type_parameter_scope`, as are calls through generic
+class type parameters. Forward annotation resolution is deferred. Static evidence
+shows a source dependency. Runtime execution and dead-code status require other
+evidence.
+
+The [acceptance fixtures](tests/test_symbol_impact.py) measured **1.000 precision
+and 1.000 recall across 11 labeled resolved sites** for the supported subset.
+The high fan-out fixture returned **23,268 UTF-8 JSON bytes** for 100 direct and
+100 transitive dependents, with 20 of each shown. Reproduce both measurements
+with `uv run pytest -q -rP tests/test_symbol_impact.py -k 'hand_labeled or high_fan_out'`.
+
+---
+
 ### `blastradius install-hook`
 
 ```bash
@@ -891,7 +985,7 @@ claude mcp list
 > relies on the client's launch directory; use explicit artifact paths when
 > querying a different repository, or configure a project-specific server.
 
-Claude now has all 10 MCP tools available in every session. When it needs to find `processPayment`, it calls `lookup_symbol("processPayment")` and gets `src/billing.py:142` back in one shot — no file scanning. When it needs to find code that validates auth tokens without knowing the exact name, it calls `semantic_search("validate auth token")`.
+Claude now has all 11 MCP tools available in every session. When it needs to find `processPayment`, it calls `lookup_symbol("processPayment")` and gets `src/billing.py:142` back in one shot — no file scanning. When it needs to find code that validates auth tokens without knowing the exact name, it calls `semantic_search("validate auth token")`.
 
 **Keep the index fresh:**
 ```bash

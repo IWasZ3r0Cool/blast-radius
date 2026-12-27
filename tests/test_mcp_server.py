@@ -47,7 +47,7 @@ def test_malformed_message_does_not_disconnect_client(client):
     client.write_raw("null")
     response = client.receive()
     assert response["error"]["code"] == -32600
-    assert len(client.send("tools/list")["result"]["tools"]) == 10
+    assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 def payload(response):
@@ -387,14 +387,14 @@ def test_protocol_errors_are_recoverable(client, raw, code):
     client.write_raw(raw)
     response = client.receive()
     assert response["error"]["code"] == code
-    assert len(client.send("tools/list")["result"]["tools"]) == 10
+    assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 def test_notifications_do_not_produce_replies(client):
     client.notify("notifications/initialized")
     client.notify("notifications/cancelled", {"requestId": "not-running"})
     client.notify("notifications/unknown", {"data": "ignored"})
-    assert len(client.send("tools/list")["result"]["tools"]) == 10
+    assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 @pytest.mark.parametrize(
@@ -445,7 +445,7 @@ def test_input_schema_failures_are_actionable(client, name, arguments, field):
     assert error["code"] == -32602
     assert field in error["message"]
     assert "Invalid" in error["message"]
-    assert len(client.send("tools/list")["result"]["tools"]) == 10
+    assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 def test_unknown_tool_is_a_protocol_error(client):
@@ -547,6 +547,133 @@ def test_agent_impact_matches_cli(tmp_path, revision, mcp_file_path):
             }
 
 
+@pytest.mark.parametrize("revision", ["2024-11-05", "2026-07-28"])
+def test_symbol_impact_matches_cli_for_selected_database(tmp_path, revision):
+    from blastradius.index import build, db_path_for
+
+    default = tmp_path / "default"
+    default.mkdir()
+    (default / "auth.py").write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(default))
+
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    (selected / "auth.py").write_text(
+        "def validate(): pass\n"
+        "def caller(cb=validate): validate()\n"
+        "def consumer(): caller()\n", encoding="utf-8"
+    )
+    (selected / "other.py").write_text(
+        "def validate(): pass\n"
+        "def staticmethod(fn): return validate\n"
+        "class Decorated:\n"
+        "    @staticmethod\n"
+        "    def target(): pass\n"
+        "def invoke(): Decorated.target()\n",
+        encoding="utf-8",
+    )
+    build(str(selected))
+    db = str(db_path_for(selected))
+
+    with launch(tmp_path, "--repo", default) as client:
+        if revision == "2024-11-05":
+            client.initialize(revision)
+        else:
+            client.version = revision
+        catalog = client.send("tools/list")["result"]["tools"]
+        assert "get_symbol_impact" in {tool["name"] for tool in catalog}
+        for selector, flags, expected in [
+            ("validate", [], "ambiguous"),
+            ("validate", ["--file", "auth.py", "--max-depth", "1"], "ok"),
+            ("validate", ["--file", "../selected/auth.py", "--max-depth", "1"], "ok"),
+            ("Decorated.target", [], "ok"),
+            ("absent", ["--file", "auth.py"], "not_found"),
+            ("validate", ["--file", "auth.py"], "unavailable"),
+        ]:
+            if expected == "unavailable":
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute(
+                        "UPDATE index_meta SET value = '2' WHERE key = 'symbol_graph_revision'"
+                    )
+            args = {"symbol": selector, "db_path": db}
+            if "--file" in flags:
+                args["file_path"] = flags[flags.index("--file") + 1]
+            if "--max-depth" in flags:
+                args["max_depth"] = 1
+            command = [
+                sys.executable, "-m", "blastradius.cli", "symbol-impact",
+                selector, "--db", db, *flags,
+            ]
+            cli = subprocess.run(
+                command, cwd=default,
+                env={**environment(), "PYTHONPATH": str(ROOT)},
+                capture_output=True, encoding="utf-8", timeout=15, check=True,
+            )
+            response = client.call_tool("get_symbol_impact", args)
+            result = payload(response)
+            assert result["status"] == expected
+            assert response["result"]["content"][0]["text"] + "\n" == cli.stdout
+            if selector == "Decorated.target":
+                assert result["blast_score"] == 0
+                assert result["target_uncertainty"]["items"][0]["resolution"] == "inferred"
+            elif expected == "ok":
+                assert result["target"]["id"] == "auth.py::validate"
+                assert result["direct"]["total"] == 1
+                assert result["direct"]["items"][0]["evidence"]["total"] == 2
+                assert result["traversal"]["score_is_lower_bound"]
+            elif expected == "ambiguous":
+                assert result["candidates"]["total"] == 2
+            else:
+                assert result["file_fallback"]["kind"] == "file_impact"
+                if expected == "unavailable":
+                    assert result["reason"] == "symbol_graph_not_ready"
+                    assert "blastradius analyze" in result["hint"]
+
+
+def test_symbol_file_selector_keeps_default_index_with_nested_repository(tmp_path):
+    from blastradius.index import build, db_path_for
+
+    root = tmp_path / "outer"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "auth.py"
+    source.write_text("def validate(): pass\n", encoding="utf-8")
+    build(str(root))
+    build(str(nested))
+    with launch(tmp_path, "--repo", root) as client:
+        client.version = "2026-07-28"
+
+        def query(file, db=None):
+            arguments = {"symbol": "validate", "file_path": file}
+            flags = [] if db is None else ["--db", str(db)]
+            if db is not None:
+                arguments["db_path"] = str(db)
+            cli = subprocess.run(
+                [sys.executable, "-m", "blastradius.cli", "symbol-impact", "validate",
+                 "--file", file, *flags],
+                cwd=root, env={**environment(), "PYTHONPATH": str(ROOT)},
+                capture_output=True, encoding="utf-8", timeout=15, check=True,
+            )
+            response = client.call_tool("get_symbol_impact", arguments)
+            assert response["result"]["content"][0]["text"] + "\n" == cli.stdout
+            return payload(response)
+
+        for selector in ("nested/auth.py", "./nested/auth.py", str(source)):
+            assert query(selector)["target"]["id"] == "nested/auth.py::validate"
+        assert query(str(source), db_path_for(nested))["target"]["id"] == "auth.py::validate"
+        missing = query(str(source), nested / "absent.db")
+        assert missing["reason"] == "database_missing"
+        assert "file_fallback" not in missing
+
+        with closing(sqlite3.connect(db_path_for(root))) as connection, connection:
+            connection.execute(
+                "UPDATE index_meta SET value = '3' WHERE key = 'symbol_graph_revision'"
+            )
+        stale = query("nested/auth.py")
+        assert stale["reason"] == "symbol_graph_not_ready"
+        assert stale["file_fallback"]["result"]["target"] == {"id": "nested/auth.py"}
+
+
 def test_modern_discovery_and_every_advertised_revision(tmp_path):
     with launch(tmp_path) as client:
         client.version = "2026-07-28"
@@ -574,7 +701,7 @@ def test_modern_discovery_and_every_advertised_revision(tmp_path):
             request_id = client.request("tools/list", request_id="catalog")
             response = client.receive()
             assert response["id"] == request_id
-            assert len(response["result"]["tools"]) == 10
+            assert len(response["result"]["tools"]) == 11
             if revision >= "2026-07-28":
                 assert response["result"]["resultType"] == "complete"
             else:
@@ -589,7 +716,7 @@ def test_modern_unknown_version_is_rejected_and_recoverable(tmp_path):
         assert "2026-07-28" in response["error"]["data"]["supported"]
         assert response["error"]["data"]["requested"] == "2099-01-01"
         client.version = "2026-07-28"
-        assert len(client.send("tools/list")["result"]["tools"]) == 10
+        assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 def test_eof_shutdown_is_clean(tmp_path):
@@ -675,7 +802,7 @@ main()
     ) as client:
         if modern:
             client.version = "2026-07-28"
-            assert len(client.send("tools/list")["result"]["tools"]) == 10
+            assert len(client.send("tools/list")["result"]["tools"]) == 11
         else:
             client.initialize()
         client.timeout = 5
@@ -700,7 +827,7 @@ main()
             )["direct_dependents"]
             == 2
         )
-        assert len(client.send("tools/list")["result"]["tools"]) == 10
+        assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 def test_history_backfill_does_not_inherit_server_input(tmp_path, monkeypatch):
@@ -839,7 +966,7 @@ def test_cancel_running_and_queued_tools_without_late_replies(tmp_path, modern):
             client.notify("notifications/cancelled", {"requestId": queued_id})
             client.notify("notifications/cancelled", {"requestId": running})
             # A catalog reply is a protocol barrier, not a guessed cancellation delay.
-            assert len(client.send("tools/list")["result"]["tools"]) == 10
+            assert len(client.send("tools/list")["result"]["tools"]) == 11
             os.write(writer, b"class Completed: pass\n")
         finally:
             if writer is not None:
@@ -1004,7 +1131,7 @@ def test_nonfinite_json_number_is_a_parse_error(client):
         '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_high_blast_files","arguments":{"threshold":NaN}}}'
     )
     assert client.receive()["error"]["code"] == -32700
-    assert len(client.send("tools/list")["result"]["tools"]) == 10
+    assert len(client.send("tools/list")["result"]["tools"]) == 11
 
 
 def test_null_arguments_is_not_an_empty_argument_object(client):
@@ -1031,7 +1158,7 @@ def test_corrupt_database_is_actionable_without_leaking_connections(tmp_path):
             )
             assert response["result"]["isError"] is True
             assert "database" in response["result"]["content"][0]["text"]
-        assert len(client.send("tools/list")["result"]["tools"]) == 10
+        assert len(client.send("tools/list")["result"]["tools"]) == 11
     assert "ResourceWarning" not in "".join(client.stderr)
 
 

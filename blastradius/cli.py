@@ -585,6 +585,33 @@ def _cmd_symbol_blast(args: argparse.Namespace) -> None:
             print("  (no files import this file — safe to change freely)")
 
 
+def _cmd_symbol_impact(args: argparse.Namespace) -> None:
+    from blastradius.artifacts import Artifacts
+    from blastradius.index import find_db
+    from blastradius.reporter import encode_agent_impact
+    from blastradius.symbol_impact import indexed_symbol_impact
+
+    try:
+        with Artifacts(Path.cwd()) as artifacts:
+            db_path = args.db
+            if db_path is None and args.file:
+                try:
+                    artifacts.find(".blastradius/index.db")
+                except FileNotFoundError:
+                    db_path = find_db(Path(args.file.replace("\\", "/")).parent)
+            result = indexed_symbol_impact(
+                artifacts,
+                args.symbol,
+                file_path=args.file,
+                db_path=db_path,
+                max_depth=args.max_depth,
+            )
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    print(encode_agent_impact(result))
+
+
 def _cmd_db(args: argparse.Namespace) -> None:
     from blastradius.index import find_db
     from blastradius.store import Store
@@ -1015,6 +1042,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_sb.add_argument("--json", action="store_true", help="Output raw JSON")
 
+    p_si = sub.add_parser(
+        "symbol-impact", help="Query indexed Python symbol dependents as versioned JSON"
+    )
+    p_si.add_argument("symbol", help="Symbol name, qualified name, or indexed ID")
+    p_si.add_argument("--file", help="Source file to disambiguate the symbol")
+    p_si.add_argument("--db", help="Path to index.db (auto-discovered if omitted)")
+    p_si.add_argument(
+        "--max-depth", type=int, help="Maximum traversal hops (default: unlimited)"
+    )
+
     # ── db ─────────────────────────────────────────────────────────────────────
     p_db = sub.add_parser("db", help="Manage the SQLite store (.blastradius/index.db)")
     p_db.add_argument("--db", help="Path to index.db (auto-discovered if omitted)")
@@ -1131,6 +1168,7 @@ def main() -> None:
         "dependencies": _cmd_dependencies,
         "high-blast": _cmd_high_blast,
         "symbol-blast": _cmd_symbol_blast,
+        "symbol-impact": _cmd_symbol_impact,
         "install-hook": _cmd_install_hook,
         "db": _cmd_db,
         "history": _cmd_history,
