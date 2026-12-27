@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from blastradius import review
+from blastradius.diff_review import collect_review_facts
 from blastradius.index import CLEAN_INDEX_META_KEY, build, db_path_for
 from blastradius.store import Store
 from blastradius.store import db as store_db
@@ -80,6 +81,272 @@ def test_review_matches_golden_from_nested_directory(repo: Path) -> None:
     result = _cli(nested, "review", "--out", "review.md")
     assert result.stdout == b""
     assert destination.read_bytes() == expected
+
+
+def test_symbol_review_distinguishes_staged_deletion_and_disk_restoration(repo: Path) -> None:
+    path = repo / "subject.py"
+    original = "def calculate():\n    return 1\n"
+    path.write_text(original)
+    (repo / "consumer.py").write_text(
+        "from subject import calculate\n\ndef run():\n    return calculate()\n"
+    )
+    base = _commit(repo, "base")
+    _git(repo, "rm", "subject.py")
+    path.write_text(original)
+
+    staged = _cli(repo, "review", "--staged").stdout.decode()
+    assert f"- Base: `HEAD` → `{base}`" in staged
+    assert "removed `subject.py::calculate`" in staged
+    assert "`consumer.py::run` → `subject.py::calculate`" in staged
+    assert "base call" in staged
+
+    restored = _cli(repo, "review", "--worktree").stdout.decode()
+    assert "## Changed files (0)" in restored
+    assert "## Changed symbols (0)" in restored
+    assert "## Test recommendations (0)" in restored
+    assert "Observed test coverage: unknown" in restored
+
+    path.write_text(original.replace("return 1", "return 2"))
+    edited = _cli(repo, "review", "--worktree").stdout.decode()
+    assert "## Changed symbols (1)" in edited
+    assert "modified `subject.py::calculate`" in edited
+    assert _cli(repo, "review", "--staged").stdout.decode() == staged
+    assert not db_path_for(repo).exists()
+
+
+def test_revision_review_maps_exact_symbols_and_pairs_git_file_renames(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject = repo / "subject.py"
+    original = (
+        "def update():\n    first = 1\n    second = 2\n    total = first + second\n"
+        "    return total\n\n"
+        "def untouched():\n    return 'sibling'\n\n"
+        "def old_name():\n    return 'rename'\n\n"
+        "def deleted():\n    return 'removed'\n\n"
+        "class Service:\n    def compute(self):\n        return 'old result'\n\n"
+        "    def sibling(self):\n        return 'same method'\n"
+    )
+    subject.write_text(original)
+    moved = "def move_me():\n    return 'moved across files'\n"
+    (repo / "origin.py").write_text("def stay():\n    return 'origin'\n\n" + moved)
+    (repo / "destination.py").write_text("def here():\n    return 'destination'\n")
+    (repo / "plain.py").write_text("def pure():\n    return 'pure file rename'\n")
+    rename_body = (
+        "def paired(value):\n    phase_one = value + 12345\n"
+        "    phase_two = phase_one * 77777\n    phase_three = phase_two + value\n"
+        "    return phase_three\n\n"
+        "def preserved():\n    return 'same across file paths'\n"
+    )
+    (repo / "before.py").write_text(rename_body)
+    base = _commit(repo, "baseline")
+    _git(repo, "tag", "baseline")
+
+    subject.write_text(
+        original.replace("first = 1", "first = 10").replace("return total", "return total + 1")
+        .replace("old_name", "new_name").replace("def deleted():\n    return 'removed'\n\n", "")
+        .replace("old result", "new result") + "\ndef created():\n    return 'new declaration'\n"
+    )
+    (repo / "origin.py").write_text("def stay():\n    return 'origin'\n")
+    (repo / "destination.py").write_text("def here():\n    return 'destination'\n\n" + moved)
+    (repo / "plain.py").rename(repo / "plain relocated.py")
+    (repo / "before.py").unlink()
+    (repo / "after.py").write_text(rename_body.replace("return phase_three", "return phase_three + 1"))
+    head = _commit(repo, "head")
+    subject.write_text("def workspace_only():\n    pass\n")
+    _git(repo, "add", "subject.py")
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=20")
+    _git(repo, "config", "diff.interHunkContext", "20")
+
+    facts = collect_review_facts(repo, mode="revisions", base="baseline", head="HEAD")
+    assert facts["inputs"] == {
+        "base": {"kind": "commit", "ref": "baseline", "commit": base},
+        "head": {"kind": "commit", "ref": "HEAD", "commit": head},
+    }
+    symbols = [
+        (item["status"], item["base"]["id"] if item["base"] else None,
+         item["head"]["id"] if item["head"] else None)
+        for item in facts["changed_symbols"]
+    ]
+    assert len(symbols) == len(set(symbols)) == 9
+    assert set(symbols) == {
+        ("modified", "before.py::paired", "after.py::paired"),
+        ("added", None, "destination.py::move_me"),
+        ("removed", "origin.py::move_me", None),
+        ("modified", "subject.py::Service.compute", "subject.py::Service.compute"),
+        ("added", None, "subject.py::created"),
+        ("removed", "subject.py::deleted", None),
+        ("added", None, "subject.py::new_name"),
+        ("removed", "subject.py::old_name", None),
+        ("modified", "subject.py::update", "subject.py::update"),
+    }
+    assert {
+        (item["base_path"], item["head_path"], bool(item["hunks"]))
+        for item in facts["changed_files"] if item["status"] == "renamed"
+    } == {("before.py", "after.py", True), ("plain.py", "plain relocated.py", False)}
+    nested = repo / "nested"
+    nested.mkdir()
+    result = _cli(nested, "review", "--base", "baseline", "--head", "HEAD", "--out", "report.md")
+    assert result.stdout == b""
+    report = (nested / "report.md").read_text()
+    assert f"- Comparison: `HEAD` → `{head}`" in report
+    assert "## Changed symbols (9)" in report
+    assert "workspace_only" not in report
+
+
+def test_worktree_review_uses_disk_for_head_and_index_paths(repo: Path) -> None:
+    subject = repo / "subject.py"
+    original = b"def before():\n    return 'base'\n\ndef sibling():\n    return 'unchanged'\n"
+    subject.write_bytes(original)
+    _commit(repo, "base")
+    subject.write_bytes(original.replace(b"'base'", b"'unstaged'").replace(b"\n", b"\r\n"))
+    (repo / "added.py").write_text("def index_only():\n    pass\n")
+    _git(repo, "add", "added.py")
+    (repo / "added.py").write_text("def on_disk():\n    pass\n")
+    (repo / "intent.py").write_text("def intended():\n    pass\n")
+    _git(repo, "add", "-N", "intent.py")
+    (repo / "untracked.py").write_text("def ignored():\n    pass\n")
+
+    staged = collect_review_facts(repo, mode="staged")
+    worktree = collect_review_facts(repo, mode="worktree")
+    assert {item["head"]["id"] for item in staged["changed_symbols"]} == {"added.py::index_only"}
+    assert {item["head"]["id"] for item in worktree["changed_symbols"]} == {
+        "subject.py::before", "added.py::on_disk", "intent.py::intended",
+    }
+    assert {item["head_path"] for item in worktree["changed_files"]} == {
+        "added.py", "intent.py", "subject.py",
+    }
+    assert staged["inputs"]["head"]["kind"] == "index"
+    assert worktree["inputs"]["head"]["kind"] == "worktree"
+    assert worktree["inputs"]["head"]["fingerprint"] != staged["inputs"]["head"]["fingerprint"]
+
+
+def test_diff_review_reports_file_fallback_and_preserves_mixed_hunks(repo: Path) -> None:
+    (repo / "module.py").write_text("setting = 1\ndef task():\n    return 1\n")
+    (repo / "imports.py").write_text(
+        "import math\n\ndef display():\n    import math\n    return math.pi\n"
+    )
+    (repo / "consumer.py").write_text("from imports import display\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_display.py").write_text("from consumer import display\n")
+    (repo / "pyproject.toml").write_text("[tool.example]\nvalue = 1\n")
+    (repo / "unsupported.js").write_text("export const mode = 1;\n")
+    (repo / "picture.bin").write_bytes(b"\0before")
+    (repo / "broken.py").write_text("def snapshot():\n    return 1\n")
+    _commit(repo, "before")
+
+    (repo / "module.py").write_text("setting = 2\ndef task(flag=False):\n    return 1\n")
+    (repo / "imports.py").write_text("import cmath\n\ndef display():\n    import cmath\n    return math.pi\n")
+    (repo / "pyproject.toml").write_text("[tool.example]\nvalue = 2\n")
+    (repo / "unsupported.js").write_text("export const mode = 2;\n")
+    (repo / "picture.bin").write_bytes(b"\0after")
+    (repo / "broken.py").write_text("def snapshot(\n")
+
+    facts = collect_review_facts(repo, mode="worktree")
+    assert {(item["status"], (item["head"] or item["base"])["id"])
+            for item in facts["changed_symbols"]} == {
+        ("modified", "module.py::task"), ("changed", "broken.py::snapshot"),
+    }
+    fallback = {(item["side"], item["file"]): item for item in facts["file_fallbacks"]}
+    assert "unmapped_hunk" in fallback["head", "module.py"]["reasons"]
+    assert "import_only" in fallback["head", "imports.py"]["reasons"]
+    assert fallback["head", "imports.py"]["dependents"] == [
+        {"file": "consumer.py", "path": ["consumer.py", "imports.py"]},
+        {"file": "tests/test_display.py", "path": ["tests/test_display.py", "consumer.py", "imports.py"]},
+    ]
+    assert "configuration" in fallback["head", "pyproject.toml"]["reasons"]
+    assert fallback["head", "pyproject.toml"]["dependents"] is None
+    assert "unsupported_language" in fallback["head", "unsupported.js"]["reasons"]
+    assert "binary_file" in fallback["head", "picture.bin"]["reasons"]
+    assert "parse_error" in fallback["head", "broken.py"]["reasons"]
+    assert facts["test_candidates"] == [{
+        "file": "tests/test_display.py",
+        "evidence": [{
+            "kind": "static", "side": side, "reason": "File dependency path",
+            "path": ["tests/test_display.py", "consumer.py", "imports.py"],
+        } for side in ("base", "head")],
+    }]
+    report = _cli(repo, "review", "--worktree").stdout.decode()
+    assert "File-level fallback" in report
+    assert "`consumer.py` → `imports.py`" in report
+    assert "Observed test coverage: unknown" in report
+
+
+def test_diff_review_deduplicates_callers_and_recommends_tests_with_evidence(repo: Path) -> None:
+    tests = repo / "tests"
+    tests.mkdir()
+    subject = repo / "orders.py"
+    subject.write_text(
+        "def first():\n    amount = 1\n    rate = 2\n    total = amount * rate\n    return total\n\n"
+        "def second():\n    return 'before'\n\n"
+        "def gone():\n    return 'deleted symbol'\n"
+    )
+    original = subject.read_text()
+    (repo / "runner.py").write_text(
+        "from orders import first, second\n"
+        "\ndef run():\n    return first() + first() + len(second())\n"
+    )
+    (tests / "test_orders.py").write_text(
+        "from runner import run\n\ndef test_runner():\n    assert run() > 0\n"
+    )
+    (tests / "test_integration.py").write_text("from orders import second\n\nsecond()\n")
+    (tests / "test_old_behavior.py").write_text(
+        "from orders import gone\n\ndef test_old_behavior():\n    assert gone()\n"
+    )
+    (repo / "pricing.py").write_text("def price():\n    return 1\n")
+    (tests / "test_pricing.py").write_text("raise RuntimeError('review never runs tests')\n")
+    _commit(repo, "before")
+    subject.write_text(
+        original.replace("amount = 1", "amount = 3").replace("return total", "return total + 1")
+        .replace("before", "after").replace("\n\ndef gone():\n    return 'deleted symbol'\n", "\n")
+    )
+    (repo / "pricing.py").write_text("def price():\n    return 2\n")
+
+    facts = collect_review_facts(repo, mode="worktree")
+    assert [item["id"] for item in facts["affected_callers"]].count("runner.py::run") == 1
+    runner = next(item for item in facts["affected_callers"] if item["id"] == "runner.py::run")
+    assert {(item["side"], item["target"]) for item in runner["evidence"]} == {
+        ("base", "orders.py::first"), ("head", "orders.py::first"),
+        ("base", "orders.py::second"), ("head", "orders.py::second"),
+    }
+    assert len(runner["evidence"]) == 4
+    candidates = {item["file"]: item["evidence"] for item in facts["test_candidates"]}
+    assert len(candidates) == len(facts["test_candidates"]) == 4
+    assert {item["kind"] for item in candidates["tests/test_orders.py"]} == {"static", "heuristic"}
+    assert any(item.get("path") == [
+        "tests/test_orders.py::test_runner", "runner.py::run", "orders.py::first",
+    ] for item in candidates["tests/test_orders.py"])
+    assert {item["kind"] for item in candidates["tests/test_integration.py"]} == {"static"}
+    assert {item["kind"] for item in candidates["tests/test_pricing.py"]} == {"heuristic"}
+    assert {item["side"] for item in candidates["tests/test_old_behavior.py"]} == {"base"}
+    assert candidates["tests/test_old_behavior.py"][0]["path"] == [
+        "tests/test_old_behavior.py::test_old_behavior", "orders.py::gone",
+    ]
+    for evidence in candidates.values():
+        for item in evidence:
+            assert item["reason"]
+            assert item["path"] if item["kind"] == "static" else item["rule"]
+    assert facts["observed_test_coverage"] == "unknown"
+    report = _cli(repo, "review", "--worktree").stdout.decode()
+    assert "advisory" in report
+    assert "static" in report and "heuristic" in report
+    assert "Observed test coverage: unknown" in report
+
+
+@pytest.mark.parametrize(
+    "args,message",
+    [
+        (("--staged", "--worktree"), b"Choose one review mode"),
+        (("--ref", "HEAD", "--base", "HEAD", "--head", "HEAD"), b"Choose one review mode"),
+        (("--head", "HEAD"), b"--base and --head must be supplied together"),
+        (("--base", "missing", "--head", "HEAD"), b"Could not resolve commit ref: 'missing'"),
+    ],
+)
+def test_diff_review_validates_modes(repo: Path, args: tuple[str, ...], message: bytes) -> None:
+    _commit(repo, "base")
+    result = _cli(repo, "review", *args, check=False)
+    assert result.returncode != 0
+    assert message in result.stderr
 
 
 def test_review_ref_is_identical_across_base_snapshot_states(

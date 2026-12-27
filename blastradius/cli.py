@@ -776,7 +776,18 @@ def _cmd_review(args: argparse.Namespace) -> None:
     from blastradius.review import build_review
 
     try:
-        markdown = build_review(Path.cwd(), ref=args.ref)
+        revisions = args.base is not None or args.head is not None
+        if sum((args.ref is not None, args.staged, args.worktree, revisions)) > 1:
+            raise ValueError("Choose one review mode: --ref, --staged, --worktree, or --base with --head")
+        if args.staged or args.worktree or revisions:
+            from blastradius.diff_review import collect_review_facts, render_diff_review
+
+            mode = "staged" if args.staged else "worktree" if args.worktree else "revisions"
+            markdown = render_diff_review(
+                collect_review_facts(Path.cwd(), mode=mode, base=args.base, head=args.head)
+            )
+        else:
+            markdown = build_review(Path.cwd(), ref=args.ref)
         if args.out is None:
             if hasattr(sys.stdout, "reconfigure"):
                 sys.stdout.reconfigure(newline="\n")
@@ -1093,11 +1104,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cs.add_argument("--json", action="store_true", help="Output raw JSON")
 
     p_review = sub.add_parser(
-        "review", help="Generate a Markdown snapshot of the dependency graph"
+        "review", help="Review the dependency graph or changes across Git inputs"
     )
     p_review.add_argument(
         "--ref", metavar="BASE", help="Compare committed HEAD against BASE"
     )
+    p_review.add_argument("--staged", action="store_true", help="Review HEAD to the Git index")
+    p_review.add_argument("--worktree", action="store_true", help="Review HEAD to the working tree")
+    p_review.add_argument("--base", metavar="BASE", help="Base revision for review with --head")
+    p_review.add_argument("--head", metavar="HEAD", help="Comparison revision for review with --base")
     p_review.add_argument(
         "--out", metavar="FILE", help="Write Markdown to FILE (default: stdout)"
     )

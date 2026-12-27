@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from heapq import nsmallest
 
@@ -82,7 +83,7 @@ def _edge_location(site: Site) -> dict:
     }
 
 
-def _coverage(graph: SymbolGraph) -> dict:
+def symbol_graph_coverage(graph: SymbolGraph) -> dict:
     gaps = [site for site in graph.sites if site.resolution != "resolved"]
     examples = nsmallest(ITEM_LIMIT, gaps, key=_site_order)
     file_counts = Counter(graph.files.values())
@@ -105,7 +106,7 @@ def _coverage(graph: SymbolGraph) -> dict:
     }
 
 
-def _paths(reverse: dict[str, list[str]], target: str, max_depth: int | None):
+def reverse_paths(reverse: dict[str, list[str]], target: str, max_depth: int | None = None):
     parents: dict[str, str] = {}
     distances = {target: 0}
     frontier = deque([target])
@@ -124,6 +125,15 @@ def _paths(reverse: dict[str, list[str]], target: str, max_depth: int | None):
             frontier.append(dependent)
     del distances[target]
     return parents, distances, complete
+
+
+def resolved_incoming(sites: Iterable[Site]) -> dict[str, dict[str, list[Site]]]:
+    """Group resolved, declaration-owned evidence by target and source."""
+    incoming: dict[str, dict[str, list[Site]]] = defaultdict(lambda: defaultdict(list))
+    for site in sites:
+        if site.resolution == "resolved" and site.target is not None and site.source is not None:
+            incoming[site.target][site.source].append(site)
+    return incoming
 
 
 def _display_path(dependent: str, parents: dict[str, str], hops: int) -> dict:
@@ -178,7 +188,7 @@ def query_symbol_graph(
             "snapshot_id": graph.snapshot_id,
             "worktree_freshness": "unchecked",
         },
-        "coverage": _coverage(graph),
+        "coverage": symbol_graph_coverage(graph),
     }
     if len(candidates) != 1:
         ordered = sorted(candidates, key=lambda decl: (decl.file, decl.range, decl.id))
@@ -190,7 +200,7 @@ def query_symbol_graph(
 
     target = candidates[0]
     declarations = {decl.id: decl for decl in graph.declarations}
-    incoming: dict[str, dict[str, list[Site]]] = defaultdict(lambda: defaultdict(list))
+    incoming = resolved_incoming(graph.sites)
     module_sites = []
     target_uncertainty = []
     for site in graph.sites:
@@ -200,13 +210,11 @@ def query_symbol_graph(
             if site.target == target.id:
                 target_uncertainty.append(site)
             continue
-        if site.source is not None:
-            incoming[site.target][site.source].append(site)
-        elif site.target == target.id:
+        if site.source is None and site.target == target.id:
             module_sites.append(site)
 
     reverse = {symbol: sorted(sources) for symbol, sources in incoming.items()}
-    parents, distances, complete = _paths(reverse, target.id, max_depth)
+    parents, distances, complete = reverse_paths(reverse, target.id, max_depth)
     direct = sorted(node for node, depth in distances.items() if depth == 1)
     transitive = sorted(
         (node for node, depth in distances.items() if depth > 1),

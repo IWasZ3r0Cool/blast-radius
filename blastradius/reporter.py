@@ -37,6 +37,16 @@ _EXTRACT_INTERFACE_URL = (
 )
 
 
+def is_test_path(path: PurePosixPath) -> bool:
+    return (
+        bool({"test", "tests", "__tests__"}.intersection(path.parts[:-1]))
+        or path.stem.startswith("test_")
+        or path.stem.endswith("_test")
+        or fnmatchcase(path.name, "*.test.*")
+        or fnmatchcase(path.name, "*.spec.*")
+    )
+
+
 def _mitigation_guidance(
     file_id: str, blast: dict, guidance_threshold: int
 ) -> list[str]:
@@ -49,13 +59,7 @@ def _mitigation_guidance(
         path = PurePosixPath(nid)
         if nid == file_id or path.suffix not in _SOURCE_SUFFIXES:
             continue
-        if (
-            {"test", "tests", "__tests__"}.intersection(path.parts[:-1])
-            or path.stem.startswith("test_")
-            or path.stem.endswith("_test")
-            or fnmatchcase(path.name, "*.test.*")
-            or fnmatchcase(path.name, "*.spec.*")
-        ):
+        if is_test_path(path):
             candidates.append(nid)
 
     if candidates:
