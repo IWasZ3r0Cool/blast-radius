@@ -80,8 +80,10 @@ def git_log(
     return commits
 
 
-def _tree_blobs(root: Path, commit_hash: str) -> dict[str, tuple[str, str]]:
-    """Read path -> (mode, blob hash) for regular files and symlinks."""
+def _tree_blobs(
+    root: Path, commit_hash: str, *, include_gitlinks: bool = False
+) -> dict[str, tuple[str, str]]:
+    """Read path to mode and object ID for regular files, symlinks and optional gitlinks."""
     result = subprocess.run(
         ["git", "ls-tree", "-rz", "--full-tree", commit_hash],
         cwd=root,
@@ -96,7 +98,9 @@ def _tree_blobs(root: Path, commit_hash: str) -> dict[str, tuple[str, str]]:
             continue
         meta, path = entry.split("\t", 1)
         mode, kind, blob_hash = meta.split()
-        if kind == "blob" and mode in {"100644", "100755", "120000"}:
+        if (kind == "blob" and mode in {"100644", "100755", "120000"}) or (
+            include_gitlinks and kind == "commit" and mode == "160000"
+        ):
             tree[path] = (mode, blob_hash)
     return tree
 

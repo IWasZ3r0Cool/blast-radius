@@ -580,6 +580,46 @@ blastradius review --ref "$BASE" --out .blastradius/review-after.md
 Share the Markdown files so the reviewer and the agent can cite the same paths,
 score changes, and dependencies. Omit `--out` to print the report to stdout.
 
+#### Review after editing
+
+Use symbol-aware review to see which Python declarations changed and which callers
+and tests may be affected. These modes read the requested Git inputs directly and
+work before you build or refresh an index.
+
+```bash
+blastradius review --worktree
+blastradius review --staged
+blastradius review --base main --head HEAD --out review.md
+```
+
+- `--worktree` compares `HEAD` with the files on disk for paths in `HEAD` or the
+  Git index. It follows Git's built-in text and line-ending rules and uses the
+  index copy for paths omitted by sparse checkout. The fingerprint identifies
+  these effective comparison inputs. Stage a brand-new file to include it. If
+  you restore a staged deletion on disk, this mode sees the restoration.
+- `--staged` compares `HEAD` with the Git index. A deletion stays visible here
+  until you stage the restoration.
+- `--base BASE --head HEAD` compares the two resolved commits. Pass both revisions.
+
+The report identifies the comparison inputs and shows affected callers and their
+paths. Deleted declarations use base-side evidence. Review shows nearby callers
+first and flags incomplete evidence when it reaches the path or hop limit.
+Git-detected file renames show both paths, even when there are no changed lines.
+File mode changes appear alongside any content changes. When a safe symlink's
+target changes, review shows the alias's symbols and their callers separately and
+identifies the link target.
+The changed-file list shows the paths that changed in the comparison inputs.
+Declaration moves across files and in-place name changes appear as removals and
+additions. Import-only edits, configuration, unsupported files, and lines outside
+Python declarations show file-level impact, with dependents marked unknown when
+the graph has no evidence.
+
+Test recommendations list Python test files present on the comparison side. A
+**static** reason shows a symbol or file dependency path. A **heuristic** reason
+identifies a changed test file or matches a changed module such as `orders.py` with
+`test_orders.py` or `orders_test.py`. Observed coverage is unknown. Treat these
+recommendations as leads for extra attention and run your normal test suite.
+
 ---
 
 ### `blastradius db`
