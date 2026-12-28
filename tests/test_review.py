@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from blastradius import review
+from blastradius import diff_review, review
 from blastradius.diff_review import collect_review_facts
 from blastradius.index import CLEAN_INDEX_META_KEY, build, db_path_for
 from blastradius.store import Store
@@ -46,11 +46,23 @@ def _cli(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _symlink(path: Path, target: str) -> None:
+def _symlink(path: Path, target: str, *, directory: bool = False) -> None:
     try:
-        path.symlink_to(target)
+        path.symlink_to(target, target_is_directory=directory)
     except OSError as exc:
         pytest.skip(f"Source symlinks are unavailable: {exc}")
+
+
+def _stage_blob(repo: Path, path: str, data: bytes, *, mode: str = "100644") -> None:
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=repo,
+        input=data, capture_output=True, check=True,
+    ).stdout.decode("ascii").strip()
+    _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
+
+
+def _stage_symlink(repo: Path, path: str, target: str) -> None:
+    _stage_blob(repo, path, os.fsencode(target), mode="120000")
 
 
 @pytest.fixture
@@ -201,6 +213,35 @@ def test_revision_review_maps_exact_symbols_and_pairs_git_file_renames(
     assert "workspace_only" not in report
 
 
+def test_revision_review_preserves_case_distinct_paths(repo: Path) -> None:
+    # Write the trees through the index so the checkout need not represent these names.
+    _git(repo, "config", "core.ignorecase", "false")
+    paths = {"Foo.py": "upper", "foo.py": "lower", "Pkg/a.py": "upper_pkg", "pkg/b.py": "lower_pkg"}
+    for path, name in paths.items():
+        _stage_blob(repo, path, f"def {name}():\n    return 1\n".encode())
+    renamed = b"def relocated():\n    return 'moved without content changes'\n"
+    _stage_blob(repo, "old/location.py", renamed)
+    _git(repo, "commit", "-m", "before")
+
+    for path, name in paths.items():
+        _stage_blob(repo, path, f"def {name}():\n    return 2\n".encode())
+    _git(repo, "update-index", "--force-remove", "--", "old/location.py")
+    _stage_blob(repo, "new/location.py", renamed)
+    _git(repo, "commit", "-m", "after")
+
+    facts = collect_review_facts(repo, mode="revisions", base="HEAD^", head="HEAD")
+    assert {row["head"]["id"] for row in facts["changed_symbols"]} == {
+        f"{path}::{name}" for path, name in paths.items()
+    }
+    changes = facts["changed_files"]
+    assert {
+        (row["base_path"], row["head_path"], row["hunks"])
+        for row in changes if row["status"] == "modified"
+    } == {(path, path, ((2, 1, 2, 1),)) for path in paths}
+    rename, = (row for row in changes if row["status"] == "renamed")
+    assert (rename["base_path"], rename["head_path"]) == ("old/location.py", "new/location.py")
+
+
 def test_worktree_review_uses_disk_for_head_and_index_paths(repo: Path) -> None:
     subject = repo / "subject.py"
     original = b"def before():\n    return 'base'\n\ndef sibling():\n    return 'unchanged'\n"
@@ -210,12 +251,15 @@ def test_worktree_review_uses_disk_for_head_and_index_paths(repo: Path) -> None:
     (repo / "added.py").write_text("def index_only():\n    pass\n")
     _git(repo, "add", "added.py")
     (repo / "added.py").write_text("def on_disk():\n    pass\n")
+    staged_before_intent = collect_review_facts(repo, mode="staged")
     (repo / "intent.py").write_text("def intended():\n    pass\n")
     _git(repo, "add", "-N", "intent.py")
     (repo / "untracked.py").write_text("def ignored():\n    pass\n")
 
     staged = collect_review_facts(repo, mode="staged")
     worktree = collect_review_facts(repo, mode="worktree")
+    assert staged["changed_files"] == staged_before_intent["changed_files"]
+    assert staged["inputs"]["head"] == staged_before_intent["inputs"]["head"]
     assert {item["head"]["id"] for item in staged["changed_symbols"]} == {"added.py::index_only"}
     assert {item["head"]["id"] for item in worktree["changed_symbols"]} == {
         "subject.py::before", "added.py::on_disk", "intent.py::intended",
@@ -226,6 +270,226 @@ def test_worktree_review_uses_disk_for_head_and_index_paths(repo: Path) -> None:
     assert staged["inputs"]["head"]["kind"] == "index"
     assert worktree["inputs"]["head"]["kind"] == "worktree"
     assert worktree["inputs"]["head"]["fingerprint"] != staged["inputs"]["head"]["fingerprint"]
+
+    (repo / "empty.py").write_bytes(b"")
+    _git(repo, "add", "empty.py")
+    with_empty = collect_review_facts(repo, mode="staged")
+    assert [(item["status"], item["head_path"]) for item in with_empty["changed_files"]] == [
+        ("added", "added.py"), ("added", "empty.py"),
+    ]
+    assert with_empty["inputs"]["head"]["fingerprint"] != staged["inputs"]["head"]["fingerprint"]
+
+
+@pytest.mark.parametrize("replacement,reason", [
+    ("directory", "unsupported_file_type"),
+    ("file_parent", "non_directory_parent"),
+    ("symlink_parent", "symlinked_parent"),
+])
+def test_worktree_review_reports_blocked_paths_at_file_level(
+    repo: Path, replacement: str, reason: str,
+) -> None:
+    package = repo / "pkg"
+    package.mkdir()
+    subject = package / "subject.py"
+    subject.write_bytes(b"def calculate():\n    return 1\n")
+    (repo / "consumer.py").write_bytes(b"from pkg.subject import calculate\n")
+    _commit(repo, "base")
+
+    subject.unlink()
+    removed = collect_review_facts(repo, mode="worktree")
+    assert [(item["status"], item["base"]["id"]) for item in removed["changed_symbols"]] == [
+        ("removed", "pkg/subject.py::calculate"),
+    ]
+    if replacement == "directory":
+        subject.mkdir()
+    else:
+        package.rmdir()
+        if replacement == "file_parent":
+            package.write_bytes(b"replacement\n")
+        else:
+            (repo / "other").mkdir()
+            _symlink(package, "other", directory=True)
+
+    facts = collect_review_facts(repo, mode="worktree")
+    change, = facts["changed_files"]
+    assert (change["status"], change["base_path"], change["head_path"], change["hunks"]) == (
+        "modified", "pkg/subject.py", "pkg/subject.py", (),
+    )
+    assert facts["changed_symbols"] == []
+    assert any(
+        item["side"] == "head" and item["file"] == "pkg/subject.py" and reason in item["reasons"]
+        for item in facts["file_fallbacks"]
+    )
+    base_fallback = next(item for item in facts["file_fallbacks"] if item["side"] == "base")
+    assert base_fallback["dependents"] == [
+        {"file": "consumer.py", "path": ["consumer.py", "pkg/subject.py"]},
+    ]
+
+
+@pytest.mark.parametrize("change_kind", ["mode_only", "content", "rename"])
+def test_staged_review_keeps_mode_changes_with_hunks_and_renames(repo: Path, change_kind: str) -> None:
+    original = (
+        b"def calculate(value):\n    first = value * 1000\n    second = first * 2000\n"
+        b"    return first + second\n\ndef sibling():\n    return 'untouched declaration'\n"
+    )
+    path = "before.py"
+    (repo / path).write_bytes(original)
+    _commit(repo, "base")
+    if change_kind == "rename":
+        path = "after.py"
+        _git(repo, "mv", "before.py", path)
+    if change_kind != "mode_only":
+        (repo / path).write_bytes(original.replace(b"first + second", b"first - second"))
+        _git(repo, "add", path)
+    _git(repo, "update-index", "--chmod=+x", path)
+
+    facts = collect_review_facts(repo, mode="staged")
+    change, = facts["changed_files"]
+    assert change["status"] == ("renamed" if change_kind == "rename" else "modified")
+    assert (change["base_path"], change["head_path"]) == ("before.py", path)
+    assert (change["base_mode"], change["head_mode"]) == ("100644", "100755")
+    if change_kind == "mode_only":
+        assert change["reason"] == "mode_change"
+        assert facts["changed_symbols"] == []
+    else:
+        assert change["hunks"] == ((4, 1, 4, 1),)
+        assert [(item["base"]["id"], item["head"]["id"]) for item in facts["changed_symbols"]] == [
+            ("before.py::calculate", f"{path}::calculate"),
+        ]
+    assert "mode `100644` → `100755`" in _cli(repo, "review", "--staged").stdout.decode("utf-8")
+
+
+@pytest.mark.parametrize("mode,native_link", [
+    ("worktree", False), ("staged", False), ("revisions", False), ("worktree", True),
+])
+def test_review_reports_alias_symbols_when_the_target_changes(
+    repo: Path, mode: str, native_link: bool,
+) -> None:
+    _git(repo, "config", "core.symlinks", str(native_link).lower())
+    original = b"def calculate():\n    return 1\n\ndef sibling():\n    return 'untouched'\n"
+    target = repo / "target.py"
+    target.write_bytes(original)
+    (repo / "consumer.py").write_bytes(b"from alias import calculate\n\ndef run():\n    return calculate()\n")
+    _git(repo, "add", "-A")
+    if native_link:
+        (repo / "links").mkdir()
+        _symlink(repo / "alias.py", "links/entry")
+        _symlink(repo / "links" / "entry", "../target.py")
+        _git(repo, "add", "alias.py", "links/entry")
+    else:
+        _stage_symlink(repo, "alias.py", "links/entry")
+        _stage_symlink(repo, "links/entry", "../target.py")
+    _git(repo, "commit", "-m", "before")
+    base = _git(repo, "rev-parse", "HEAD")
+    if not native_link:
+        _git(repo, "checkout", "--", "alias.py", "links/entry")
+        assert not (repo / "alias.py").is_symlink()
+
+    assert collect_review_facts(repo, mode="worktree")["changed_files"] == []
+    target.write_bytes(original.replace(b"return 1", b"return 2"))
+    if mode != "worktree":
+        _git(repo, "add", "target.py")
+        if mode == "revisions":
+            _git(repo, "commit", "-m", "change target")
+        # The staged and revision snapshots must never read the current link or source.
+        (repo / "alias.py").write_bytes(b"missing.py")
+        target.write_bytes(b"def workspace_only():\n    pass\n")
+
+    kwargs = {"base": base, "head": "HEAD"} if mode == "revisions" else {}
+    facts = collect_review_facts(repo, mode=mode, **kwargs)
+    change, = facts["changed_files"]
+    assert (change["head_path"], change["hunks"]) == ("target.py", ((2, 1, 2, 1),))
+    symbols = {item["head"]["id"]: item for item in facts["changed_symbols"]}
+    assert set(symbols) == {"target.py::calculate", "alias.py::calculate"}
+    assert "via_symlink" not in symbols["target.py::calculate"]
+    assert symbols["alias.py::calculate"]["via_symlink"] == {
+        "base": "target.py", "head": "target.py",
+    }
+    caller, = facts["affected_callers"]
+    assert {(item["side"], tuple(item["path"])) for item in caller["evidence"]} == {
+        ("base", ("consumer.py::run", "alias.py::calculate")),
+        ("head", ("consumer.py::run", "alias.py::calculate")),
+    }
+    if mode == "worktree":
+        report = _cli(repo, "review", "--worktree").stdout.decode("utf-8")
+        assert "## Changed files (1)" in report
+        assert "modified `alias.py::calculate` (via symlink to `target.py`)" in report
+
+
+def test_worktree_review_keeps_base_alias_evidence_when_target_disappears(repo: Path) -> None:
+    _git(repo, "config", "core.symlinks", "false")
+    source = repo / "extensionless"
+    original = b"def calculate():\n    return 1\n"
+    source.write_bytes(original)
+    (repo / "alternate").write_bytes(original.replace(b"return 1", b"return 3"))
+    (repo / "test_alias.py").write_bytes(b"def test_something():\n    assert True\n")
+    (repo / "consumer.py").write_bytes(b"from alias import calculate\n\ndef run():\n    return calculate()\n")
+    _git(repo, "add", "-A")
+    _stage_symlink(repo, "alias.py", "extensionless")
+    _git(repo, "commit", "-m", "before")
+    _git(repo, "checkout", "--", "alias.py")
+
+    source.write_bytes(original.replace(b"return 1", b"return 2"))
+    edited = collect_review_facts(repo, mode="worktree")
+    assert [item["head_path"] for item in edited["changed_files"]] == ["extensionless"]
+    modified, = edited["changed_symbols"]
+    assert modified["head"]["id"] == "alias.py::calculate"
+    assert modified["via_symlink"]["head"] == "extensionless"
+    candidate, = edited["test_candidates"]
+    assert candidate["file"] == "test_alias.py"
+    reason, = candidate["evidence"]
+    assert (reason["kind"], reason["rule"], reason["changed_file"]) == (
+        "heuristic", "matching_module_name", "alias.py",
+    )
+
+    source.write_bytes(original)
+    alias = repo / "alias.py"
+    alias.write_bytes(b"alternate")
+    retargeted = collect_review_facts(repo, mode="worktree")
+    assert [item["head_path"] for item in retargeted["changed_files"]] == ["alias.py"]
+    linked, = retargeted["changed_symbols"]
+    assert linked["head"]["id"] == "alias.py::calculate"
+    assert linked["via_symlink"] == {"base": "extensionless", "head": "alternate"}
+    assert retargeted["test_candidates"] == [candidate]
+
+    alias.write_bytes(b"extensionless")
+    source.unlink()
+    facts = collect_review_facts(repo, mode="worktree")
+    uncertain, = facts["changed_symbols"]
+    assert uncertain["status"] == "changed"
+    assert uncertain["base"]["id"] == "alias.py::calculate"
+    assert uncertain["head"] is None
+    assert facts["graph_gaps"]["head"]["unresolved_symlinks"]["alias.py"] == "missing_symlink_target"
+    caller, = facts["affected_callers"]
+    assert [(item["side"], item["path"]) for item in caller["evidence"]] == [
+        ("base", ["consumer.py::run", "alias.py::calculate"]),
+    ]
+
+
+def test_staged_review_resolves_symlinked_ignore_and_reports_unsafe_links(repo: Path) -> None:
+    (repo / "rules").write_bytes(b"excluded.py\n")
+    excluded = repo / "excluded.py"
+    excluded.write_bytes(b"def hidden():\n    return 1\n")
+    _git(repo, "add", "-A")
+    for path, target in {
+        ".gitignore": "rules", "escape.py": "../escape", "broken.py": "missing.py",
+        "cycle.py": "other", "other": "cycle.py", "blocked.py": "excluded.py/../excluded.py",
+    }.items():
+        _stage_symlink(repo, path, target)
+    _git(repo, "commit", "-m", "before")
+    excluded.write_bytes(b"def hidden():\n    return 2\n")
+    _git(repo, "add", "excluded.py")
+
+    facts = collect_review_facts(repo, mode="staged")
+    assert [item["head_path"] for item in facts["changed_files"]] == ["excluded.py"]
+    assert facts["changed_symbols"] == []
+    assert facts["graph_gaps"]["head"]["unresolved_symlinks"] == {
+        "blocked.py": "unsupported_symlink_target", "broken.py": "missing_symlink_target",
+        "cycle.py": "symlink_resolution_limit", "escape.py": "unsafe_symlink_target",
+        "other": "symlink_resolution_limit",
+    }
+    report = _cli(repo, "review", "--staged").stdout.decode("utf-8")
+    assert "`escape.py`: unsafe symlink target" in report
 
 
 @pytest.mark.parametrize("prefix", [b"", b"r", b"f", b"rf"])
@@ -531,10 +795,58 @@ def test_diff_review_deduplicates_callers_and_recommends_tests_with_evidence(rep
             assert item["reason"]
             assert item["path"] if item["kind"] == "static" else item["rule"]
     assert facts["observed_test_coverage"] == "unknown"
+    assert not facts["caller_evidence_truncated"]
     report = _cli(repo, "review", "--worktree").stdout.decode()
     assert "advisory" in report
     assert "static" in report and "heuristic" in report
     assert "Observed test coverage: unknown" in report
+    assert "Caller evidence is incomplete" not in report
+
+
+@pytest.mark.parametrize("limit", ["count", "depth"])
+def test_diff_review_prioritizes_direct_callers_and_reports_omissions(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, limit: str,
+) -> None:
+    if limit == "count":
+        monkeypatch.setattr(diff_review, "ITEM_LIMIT", 3)
+    else:
+        monkeypatch.setattr(diff_review, "PATH_HOP_LIMIT", 2)
+
+    subject = repo / "subject.py"
+    subject.write_bytes(b"def changed():\n    return 1\n")
+    (repo / "callers.py").write_bytes(
+        b"from subject import changed\n\n"
+        b"def first():\n    return changed()\n\n"
+        b"def second():\n    return changed()\n\n"
+        b"def middle():\n    return first()\n\n"
+        b"def distant():\n    return middle()\n\n"
+        b"changed()\n"
+    )
+    (repo / "test_subject.py").write_bytes(b"def test_something():\n    assert True\n")
+    _commit(repo, "before")
+    subject.write_bytes(b"def changed():\n    return 2\n")
+
+    facts = collect_review_facts(repo, mode="worktree")
+    expected = {
+        f"callers.py::{name}": [f"callers.py::{name}", "subject.py::changed"]
+        for name in ("<module>", "first", "second")
+    }
+    if limit == "depth":
+        expected["callers.py::middle"] = ["callers.py::middle", "callers.py::first", "subject.py::changed"]
+    assert {row["id"] for row in facts["affected_callers"]} == set(expected)
+    for row in facts["affected_callers"]:
+        assert [(item["side"], item["path"]) for item in row["evidence"]] == [
+            ("base", expected[row["id"]]), ("head", expected[row["id"]]),
+        ]
+    changed, = facts["changed_symbols"]
+    assert changed["head"]["id"] == "subject.py::changed"
+    test, = facts["test_candidates"]
+    assert test["file"] == "test_subject.py"
+    assert {item["kind"] for item in test["evidence"]} == {"heuristic"}
+    assert facts["caller_evidence_truncated"]
+    report = diff_review.render_diff_review(facts)
+    assert "Caller evidence is incomplete" in report
+    assert "Static test suggestions may also be incomplete" in report
 
 
 @pytest.mark.parametrize(

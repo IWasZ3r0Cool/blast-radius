@@ -602,11 +602,17 @@ blastradius review --base main --head HEAD --out review.md
 - `--base BASE --head HEAD` compares the two resolved commits. Pass both revisions.
 
 The report identifies the comparison inputs and shows affected callers and their
-paths. Deleted declarations use base-side evidence. Git-detected file renames show
-both paths, even when there are no changed lines. Declaration moves across files
-and in-place name changes appear as removals and additions. Import-only edits,
-configuration, unsupported files, and lines outside Python declarations show
-file-level impact, with dependents marked unknown when the graph has no evidence.
+paths. Deleted declarations use base-side evidence. Review shows nearby callers
+first and flags incomplete evidence when it reaches the path or hop limit.
+Git-detected file renames show both paths, even when there are no changed lines.
+File mode changes appear alongside any content changes. When a safe symlink's
+target changes, review shows the alias's symbols and their callers separately and
+identifies the link target.
+The changed-file list shows the paths that changed in the comparison inputs.
+Declaration moves across files and in-place name changes appear as removals and
+additions. Import-only edits, configuration, unsupported files, and lines outside
+Python declarations show file-level impact, with dependents marked unknown when
+the graph has no evidence.
 
 Test recommendations list Python test files present on the comparison side. A
 **static** reason shows a symbol or file dependency path. A **heuristic** reason

@@ -8,6 +8,7 @@ import ast
 import tokenize
 from collections import defaultdict
 from dataclasses import asdict
+from heapq import nsmallest
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 
@@ -19,10 +20,13 @@ from blastradius.review import _code
 from blastradius.review_changes import (
     FileChange,
     capture_comparison,
+    compare_alias_sources,
     compare_files,
     source_snapshot,
 )
 from blastradius.symbol_graph import (
+    ITEM_LIMIT,
+    PATH_HOP_LIMIT,
     Declaration,
     Site,
     resolved_incoming,
@@ -132,7 +136,11 @@ def _map_side(
     if path.suffix != ".py":
         return set(), reasons | {"unsupported_language"}, []
     if status != "parsed":
-        return set(), reasons | {status or "excluded_python_file"}, []
+        if status:
+            reasons.add(status)
+        elif not reasons or file in snapshot.paths:
+            reasons.add("excluded_python_file")
+        return set(), reasons, []
     data = snapshot.read(file)
     normalized = data.replace(b"\r\n", b"\n")
     lines = normalized.split(b"\n")
@@ -193,6 +201,7 @@ def _symbol_changes(
 
 class _CallerPaths:
     def __init__(self, sites: tuple[Site, ...]):
+        self.truncated = False
         self.incoming = resolved_incoming(sites)
         self.reverse = {target: sorted(sources) for target, sources in self.incoming.items()}
         calls = resolved_incoming(site for site in sites if site.kind == "call")
@@ -202,15 +211,33 @@ class _CallerPaths:
             if site.resolution == "resolved" and site.source is None and site.target is not None:
                 self.module_sites[site.target].setdefault((site.file, site.kind), site)
 
-    def evidence(self, target: str, side: str):
-        parents, distances, _ = reverse_paths(self.reverse, target)
-        call_parents, call_distances, _ = reverse_paths(self.call_reverse, target)
+    def _endpoints(self, target: str, distances: dict[str, int]):
         # Include module-level users of the target and of declarations reached
         # through it. A module is an endpoint, not a declaration in traversal.
-        for source in [target, *distances]:
+        for site in self.module_sites.get(target, {}).values():
+            yield 1, target, site
+        for source, depth in distances.items():
+            yield depth, source, None
+            for site in self.module_sites.get(source, {}).values():
+                yield depth + 1, source, site
+
+    def evidence(self, target: str, side: str):
+        parents, distances, complete = reverse_paths(self.reverse, target, PATH_HOP_LIMIT)
+        call_parents, call_distances, _ = reverse_paths(self.call_reverse, target, PATH_HOP_LIMIT)
+        # Keep nearby callers first and check one extra endpoint for omissions.
+        endpoints = nsmallest(ITEM_LIMIT + 1, self._endpoints(target, distances), key=lambda item: item[0])
+        if not complete or len(endpoints) > ITEM_LIMIT:
+            self.truncated = True
+        for depth, source, module_site in endpoints[:ITEM_LIMIT]:
+            if depth > PATH_HOP_LIMIT:
+                self.truncated = True
+                break
             chain = [source]
-            locations = []
-            links = call_parents if source in call_distances else parents
+            locations = [asdict(module_site)] if module_site is not None else []
+            # Keep direct paths direct. Otherwise prefer an all-call path if it fits.
+            call_limit = 1 if depth == 1 else PATH_HOP_LIMIT - int(module_site is not None)
+            call_depth = call_distances.get(source)
+            links = call_parents if call_depth is not None and call_depth <= call_limit else parents
             while chain[-1] in links:
                 caller = chain[-1]
                 parent = links[caller]
@@ -220,12 +247,9 @@ class _CallerPaths:
                 )
                 locations.append(asdict(site))
                 chain.append(parent)
-            if locations:
-                yield source, locations[0]["file"], self._evidence(side, target, chain, locations)
-            for site in self.module_sites.get(source, {}).values():
-                module = f"{site.file}::<module>"
-                path = [module, *chain]
-                yield module, site.file, self._evidence(side, target, path, [asdict(site), *locations])
+            if module_site is not None:
+                chain.insert(0, f"{module_site.file}::<module>")
+            yield chain[0], locations[0]["file"], self._evidence(side, target, chain, locations)
 
     @staticmethod
     def _evidence(side: str, target: str, path: list[str], sites: list[dict]) -> dict:
@@ -257,7 +281,7 @@ def _file_fallbacks(side: str, snapshot: Snapshot, reasons: dict[str, set[str]])
     return results
 
 
-def _test_candidates(facts: dict, snapshot: Snapshot) -> list[dict]:
+def _test_candidates(facts: dict, snapshot: Snapshot, changes: list[FileChange]) -> list[dict]:
     tests = {
         file for file in snapshot.files if file.endswith(".py") and is_test_path(PurePosixPath(file))
     }
@@ -285,23 +309,22 @@ def _test_candidates(facts: dict, snapshot: Snapshot) -> list[dict]:
     by_name = defaultdict(list)
     for file in sorted(tests):
         by_name[PurePosixPath(file).name].append(file)
-    for change in facts["changed_files"]:
-        if change["head_path"] in tests:
-            file = change["head_path"]
+    for file in dict.fromkeys(change.head_path for change in changes):
+        if file in tests:
             candidates[file].append({
                 "kind": "heuristic", "rule": "changed_test_file", "changed_file": file,
                 "reason": "The changed file matches a Python test path convention",
             })
-        for file in dict.fromkeys((change["base_path"], change["head_path"])):
-            if file is None or not file.endswith(".py") or is_test_path(PurePosixPath(file)):
-                continue
-            stem = PurePosixPath(file).stem
-            for name in (f"test_{stem}.py", f"{stem}_test.py"):
-                for test in by_name[name]:
-                    candidates[test].append({
-                        "kind": "heuristic", "rule": "matching_module_name", "changed_file": file,
-                        "reason": "Test filename matches the changed module",
-                    })
+    for file in dict.fromkeys(path for change in changes for path in (change.base_path, change.head_path)):
+        if file is None or not file.endswith(".py") or is_test_path(PurePosixPath(file)):
+            continue
+        stem = PurePosixPath(file).stem
+        for name in (f"test_{stem}.py", f"{stem}_test.py"):
+            for test in by_name[name]:
+                candidates[test].append({
+                    "kind": "heuristic", "rule": "matching_module_name", "changed_file": file,
+                    "reason": "Test filename matches the changed module",
+                })
     return [{"file": file, "evidence": evidence} for file, evidence in sorted(candidates.items())]
 
 
@@ -315,12 +338,17 @@ def collect_review_facts(
         "mode": mode, "repository": str(root), "inputs": inputs,
         "changed_files": [asdict(change) for change in changes],
         "changed_symbols": [], "affected_callers": [], "file_fallbacks": [],
+        "caller_evidence_truncated": False,
         "test_candidates": [], "observed_test_coverage": "unknown", "graph_gaps": {},
     }
     if not changes:
         return facts
 
     snapshots = {"base": source_snapshot(before), "head": source_snapshot(after)}
+    alias_changes = compare_alias_sources(
+        snapshots["base"], snapshots["head"], base_paths=before.keys(), head_paths=after.keys(),
+    )
+    source_changes = changes + alias_changes
     graphs = {side: analyze_python_symbols(snapshot) for side, snapshot in snapshots.items()}
     declarations = {}
     caller_paths = {}
@@ -331,13 +359,16 @@ def collect_review_facts(
             by_path[decl.file].append(decl)
         declarations[side] = by_path
         caller_paths[side] = _CallerPaths(graph.sites)
-        facts["graph_gaps"][side] = symbol_graph_coverage(graph)
+        coverage = symbol_graph_coverage(graph)
+        if link_gaps := snapshots[side].link_gaps:
+            coverage["unresolved_symlinks"] = link_gaps
+        facts["graph_gaps"][side] = coverage
 
-    for change in changes:
+    for change in source_changes:
         mapped = {}
         for side, offset, path in (("base", 0, change.base_path), ("head", 2, change.head_path)):
             decls = declarations[side].get(path, [])
-            status = graphs[side].files.get(path)
+            status = graphs[side].files.get(path) or snapshots[side].link_gaps.get(path)
             ids, reasons, lines = _map_side(change, offset, path, snapshots[side], decls, status)
             if path is not None and reasons:
                 fallback[side].setdefault(path, set()).update(reasons)
@@ -347,6 +378,13 @@ def collect_review_facts(
         symbols = _symbol_changes(
             old, new, old_ids, new_ids, old_lines, new_lines, old_unknown, new_unknown
         )
+        for symbol in symbols:
+            via = {}
+            for side in _SIDES:
+                if symbol[side] and (target := snapshots[side].aliases.get(symbol[side]["file"])):
+                    via[side] = target
+            if via:
+                symbol["via_symlink"] = via
         facts["changed_symbols"].extend(symbols)
         for side, ids, path in (("base", old_ids, change.base_path), ("head", new_ids, change.head_path)):
             reported = {item[side]["id"] for item in symbols if item[side]}
@@ -362,10 +400,11 @@ def collect_review_facts(
                     if evidence not in record["evidence"]:
                         record["evidence"].append(evidence)
     facts["affected_callers"] = [callers[key] for key in sorted(callers)]
+    facts["caller_evidence_truncated"] = any(paths.truncated for paths in caller_paths.values())
     facts["file_fallbacks"] = [
         item for side in _SIDES for item in _file_fallbacks(side, snapshots[side], fallback[side])
     ]
-    facts["test_candidates"] = _test_candidates(facts, snapshots["head"])
+    facts["test_candidates"] = _test_candidates(facts, snapshots["head"], source_changes)
     return facts
 
 
@@ -385,7 +424,12 @@ def render_diff_review(facts: dict) -> str:
     lines.extend(["", f"## Changed files ({len(changes)})", ""])
     for change in changes:
         paths = dict.fromkeys(path for path in (change["base_path"], change["head_path"]) if path)
-        lines.append(f"- {change['status']} " + " → ".join(map(_code, paths)))
+        path_text = " → ".join(map(_code, paths))
+        base_mode, head_mode = change["base_mode"], change["head_mode"]
+        mode = ""
+        if base_mode and head_mode and base_mode != head_mode:
+            mode = f" (mode {_code(base_mode)} → {_code(head_mode)})"
+        lines.append(f"- {change['status']} {path_text}{mode}")
     symbols = facts["changed_symbols"]
     lines.extend(["", f"## Changed symbols ({len(symbols)})", ""])
     for change in symbols:
@@ -397,10 +441,21 @@ def render_diff_review(facts: dict) -> str:
                 location = f"{symbol['file']}:{span['start_line']}-{span['end_line']}"
                 ranges.append(f"{side} {_code(location)}")
         names_text = " → ".join(map(_code, names))
+        if via := change.get("via_symlink"):
+            targets = " → ".join(map(_code, dict.fromkeys(via.values())))
+            names_text += f" (via symlink to {targets})"
         reason = f" ({change['reason'].replace('_', ' ')})" if "reason" in change else ""
         lines.append(f"- {change['status']} {names_text}{reason} ({', '.join(ranges)})")
     callers = facts["affected_callers"]
     lines.extend(["", f"## Affected callers and references ({len(callers)})", ""])
+    if facts.get("caller_evidence_truncated"):
+        lines.extend([
+            (
+                "Caller evidence is incomplete because review limits paths and hops per changed symbol and side. "
+                "Static test suggestions may also be incomplete."
+            ),
+            "",
+        ])
     for caller in callers:
         lines.append(f"- {_code(caller['id'])}")
         for evidence in caller["evidence"]:
@@ -432,6 +487,8 @@ def render_diff_review(facts: dict) -> str:
                 f"- {side}: {gap['unparsed_files']['total']} unparsed files, "
                 f"{usage['total']} unresolved or inferred sites{detail}"
             )
+            for file, reason in gap.get("unresolved_symlinks", {}).items():
+                lines.append(f"  - {_code(file)}: {reason.replace('_', ' ')}")
 
     tests = facts["test_candidates"]
     lines.extend([

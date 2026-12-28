@@ -9,8 +9,10 @@ import os
 import re
 import stat
 import subprocess
+from collections import deque
+from collections.abc import Collection
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 
 from blastradius.import_graph.snapshot import Snapshot
@@ -51,6 +53,15 @@ class FileChange:
     # One-based start and count on the base and comparison sides.
     hunks: tuple[tuple[int, int, int, int], ...] = ()
     reason: str | None = None
+    base_mode: str | None = None
+    head_mode: str | None = None
+
+
+class ReviewSnapshot(Snapshot):
+    def __init__(self, contents: dict[str, bytes], aliases: dict[str, str], link_gaps: dict[str, str]):
+        super().__init__(contents, contents.__getitem__)
+        self.aliases = aliases
+        self.link_gaps = link_gaps
 
 
 def _git(root: Path, *args: str, diff: bool = False) -> bytes:
@@ -104,33 +115,45 @@ def _valid_path(path: str) -> bool:
 
 
 def _disk_entry(
-    root: Path, path: str, gitlink: str | None, *, filemode: bool
+    root: Path, path: str, gitlink: str | None, *, filemode: bool, link_stub: bool
 ) -> tuple[FileEntry | None, bool]:
     """Return the disk entry and whether the path was absent."""
     if not _valid_path(path):
         return FileEntry("unknown", None, "unsupported_path"), False
-    local = root / path
     try:
-        # A tracked directory can be replaced by a symlink. Never follow it
-        # while reading the recorded descendants.
-        if local.parent.resolve() != local.parent:
-            return None, False
+        # Check ancestors before reading descendants. Some platforms report an
+        # absent child when its parent has actually become a regular file.
+        local = root
+        parts = path.split("/")
+        for part in parts[:-1]:
+            local /= part
+            parent = local.lstat()
+            junction = os.name == "nt" and parent.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            if stat.S_ISLNK(parent.st_mode) or junction:
+                return FileEntry("unknown", None, "symlinked_parent"), False
+            if not stat.S_ISDIR(parent.st_mode):
+                return FileEntry("unknown", None, "non_directory_parent"), False
+        local /= parts[-1]
         mode = local.lstat().st_mode
         if stat.S_ISREG(mode):
+            if link_stub:
+                return FileEntry("120000", local.read_bytes()), False
             executable = filemode and bool(mode & stat.S_IXUSR)
             return FileEntry("100755" if executable else "100644", local.read_bytes()), False
         if stat.S_ISLNK(mode):
-            return FileEntry("120000", os.fsencode(os.readlink(local))), False
+            # Git for Windows uses forward slashes in native link targets.
+            target = os.readlink(local).replace(os.sep, "/")
+            return FileEntry("120000", os.fsencode(target)), False
         if stat.S_ISDIR(mode):
             if gitlink is None:
-                return None, False
+                return FileEntry("unknown", None, "unsupported_file_type"), False
             oid = git_resolve(local, "HEAD") if (local / ".git").exists() else None
             return FileEntry("160000", (oid or gitlink).encode("ascii")), False
         return FileEntry("unknown", None, "unsupported_file_type"), False
     except FileNotFoundError:
         return None, True
     except NotADirectoryError:
-        return None, False
+        return FileEntry("unknown", None, "non_directory_parent"), False
     except (OSError, RuntimeError):
         return FileEntry("unknown", None, "unreadable"), False
 
@@ -170,6 +193,14 @@ def _normalize_worktree_eol(
             entries[path] = replace(entry, data=entry.data.replace(b"\r\n", b"\n"))
 
 
+def _config_enabled(root: Path, name: str) -> bool:
+    config = subprocess.run(
+        ["git", "config", "--bool", "--get", name],
+        cwd=root, check=False, capture_output=True, timeout=10,
+    )
+    return config.stdout.strip() != b"false"
+
+
 def _worktree(
     root: Path, base_commit: str, tree: dict[str, tuple[str, str]], base_entries: dict[str, FileEntry]
 ) -> dict[str, FileEntry]:
@@ -183,18 +214,21 @@ def _worktree(
             if stage == "0" or path not in index:
                 index[path] = _IndexEntry(mode, oid, stage == "0" and tag == "S")
 
-    config = subprocess.run(
-        ["git", "config", "--bool", "--get", "core.filemode"],
-        cwd=root, check=False, capture_output=True, timeout=10,
+    filemode = _config_enabled(root, "core.filemode")
+    has_links = any(entry.mode == "120000" for entry in index.values()) or any(
+        mode == "120000" for mode, _ in tree.values()
     )
-    filemode = config.stdout.strip() != b"false"
+    link_stubs = has_links and not _config_enabled(root, "core.symlinks")
     captured = {}
     sparse = {}
     eol_candidates = set()
     for path in sorted(tree.keys() | index.keys()):
         indexed = index.get(path)
         mode, oid = (indexed.mode, indexed.oid) if indexed else tree[path]
-        entry, absent = _disk_entry(root, path, oid if mode == "160000" else None, filemode=filemode)
+        entry, absent = _disk_entry(
+            root, path, oid if mode == "160000" else None,
+            filemode=filemode, link_stub=link_stubs and mode == "120000",
+        )
         if entry is not None:
             if not filemode and entry.regular and mode in REGULAR_MODES:
                 entry = FileEntry(mode, entry.data)
@@ -282,35 +316,104 @@ def capture_comparison(
     return root, inputs, before, after
 
 
-def source_snapshot(entries: dict[str, FileEntry]) -> Snapshot:
-    def read(path: str) -> bytes:
-        data = entries[path].data
-        assert data is not None
-        return data
+def _resolve_link(
+    path: str, entries: dict[str, FileEntry], directories: set[str],
+) -> tuple[str | None, str | None]:
+    if not _valid_path(path):
+        return None, "unsafe_symlink_target"
+    pending = deque(path.split("/"))
+    parts: list[str] = []
+    expansions = 0
+    while pending:
+        part = pending.popleft()
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not parts:
+                return None, "unsafe_symlink_target"
+            parts.pop()
+            continue
+        if _invalid_path_part(part):
+            return None, "unsafe_symlink_target"
+        candidate = "/".join([*parts, part])
+        entry = entries.get(candidate)
+        if entry is None:
+            if candidate not in directories:
+                return None, "missing_symlink_target"
+            parts.append(part)
+        elif entry.mode == "120000" and entry.data is not None:
+            expansions += 1
+            if expansions > 64:
+                return None, "symlink_resolution_limit"
+            try:
+                target = os.fsdecode(entry.data)
+            except UnicodeError:
+                return None, "unsafe_symlink_target"
+            if not target or "\0" in target or PureWindowsPath(target).anchor:
+                return None, "unsafe_symlink_target"
+            pending.extendleft(reversed(target.replace(os.sep, "/").split("/")))
+        elif entry.regular and not pending:
+            return candidate, None
+        else:
+            return None, "unsupported_symlink_target"
+    return None, "unsupported_symlink_target"
 
-    return Snapshot((path for path, entry in entries.items() if entry.regular), read)
+
+def source_snapshot(entries: dict[str, FileEntry]) -> ReviewSnapshot:
+    contents = {
+        path: entry.data for path, entry in entries.items()
+        if entry.mode in REGULAR_MODES and entry.data is not None
+    }
+    links = sorted(path for path, entry in entries.items() if entry.mode == "120000")
+    aliases = {}
+    gaps = {}
+    if links:
+        directories = {
+            path[:position] for path in entries for position, char in enumerate(path) if char == "/"
+        }
+        for path in links:
+            target, reason = _resolve_link(path, entries, directories)
+            if target is not None:
+                aliases[path] = target
+                contents[path] = contents[target]
+            elif reason is not None:
+                gaps[path] = reason
+
+    return ReviewSnapshot(contents, aliases, gaps)
 
 
-def _text_changes(before: dict[str, bytes], after: dict[str, bytes]) -> list[FileChange]:
+def _text_changes(
+    before: dict[str, bytes], after: dict[str, bytes], *, detect_renames: bool = True,
+) -> list[FileChange]:
     if not before and not after:
         return []
+    paths = sorted(before.keys() | after.keys())
+    basenames = sorted({path.rsplit("/", 1)[-1] for path in paths})
+    leaf_ids = {name: index for index, name in enumerate(basenames)}
+    # Separate Git paths even on case-insensitive filesystems. Matching basenames
+    # still get matching leaf names for Git's rename heuristic.
+    projected = {
+        path: f"{index:08d}/{leaf_ids[path.rsplit('/', 1)[-1]]:08d}"
+        for index, path in enumerate(paths)
+    }
+    originals = {name: path for path, name in projected.items()}
     with TemporaryDirectory(prefix="blastradius-diff-") as temporary:
         root = Path(temporary)
         for side, files in (("base", before), ("head", after)):
             directory = root / side
             directory.mkdir()
             for path, data in files.items():
-                file = directory / path
-                file.parent.mkdir(parents=True, exist_ok=True)
-                with file.open("xb") as output:
-                    output.write(data)
+                file = directory / projected[path]
+                file.parent.mkdir()
+                file.write_bytes(data)
         # EOL rules were already applied during capture. Compare the projected
         # bytes without inheriting machine-wide text conversion rules.
         output = _git(
             root, "-c", "core.autocrlf=false", "-c", f"core.attributesFile={os.devnull}",
             "diff", "--no-index", "--no-ext-diff",
             "--no-textconv", "--no-color", "--no-relative", "--no-indent-heuristic",
-            "--diff-algorithm=myers", "--find-renames", "--raw", "-z", "--patch",
+            "--diff-algorithm=myers", "--find-renames" if detect_renames else "--no-renames",
+            "--raw", "-z", "--patch",
             "--unified=0", "--inter-hunk-context=0", "--", "base", "head", diff=True,
         )
     if not output:
@@ -321,13 +424,13 @@ def _text_changes(before: dict[str, bytes], after: dict[str, bytes]) -> list[Fil
     # Git emits the NUL-delimited raw inventory before the corresponding patch
     # sections. Lines inside a hunk are prefixed, even if they look like headers.
     sections = patch.split(b"\ndiff --git ")
-    records = iter(raw.split(b"\0"))
+    records = iter(raw.decode("ascii").split("\0"))
     pairs = []
     for header in records:
-        code = chr(header.split()[-1][0])
-        path = os.fsdecode(next(records)).split("/", 1)[1]
+        code = header.split()[-1][0]
+        path = originals[next(records).split("/", 1)[1]]
         old_path = path if code != "A" else None
-        new_path = os.fsdecode(next(records)).split("/", 1)[1] if code == "R" else path
+        new_path = originals[next(records).split("/", 1)[1]] if code == "R" else path
         status = {"A": "added", "D": "removed", "R": "renamed", "M": "modified"}[code]
         pairs.append((status, old_path, new_path if code != "D" else None))
     if len(pairs) != len(sections):
@@ -346,6 +449,36 @@ def _text_changes(before: dict[str, bytes], after: dict[str, bytes]) -> list[Fil
     return changes
 
 
+def compare_alias_sources(
+    base: ReviewSnapshot, head: ReviewSnapshot, *, base_paths: Collection[str], head_paths: Collection[str],
+) -> list[FileChange]:
+    """Compare effective sources at alias paths without adding Git file changes."""
+    before: dict[str, bytes] = {}
+    after: dict[str, bytes] = {}
+    for path in sorted(base.aliases.keys() | head.aliases.keys()):
+        old = base.read(path) if path in base.paths else None
+        new = head.read(path) if path in head.paths else None
+        if old == new:
+            continue
+        if old is not None:
+            before[path] = old
+        if new is not None:
+            after[path] = new
+
+    changes = []
+    for change in _text_changes(before, after, detect_renames=False):
+        path = change.head_path or change.base_path
+        assert path is not None
+        # A link that is still captured but cannot be resolved has unknown
+        # declarations on that side, even if its effective content disappeared.
+        changes.append(replace(
+            change,
+            base_path=path if path in base_paths else None,
+            head_path=path if path in head_paths else None,
+        ))
+    return changes
+
+
 def compare_files(before: dict[str, FileEntry], after: dict[str, FileEntry]) -> list[FileChange]:
     old_text: dict[str, bytes] = {}
     new_text: dict[str, bytes] = {}
@@ -360,7 +493,10 @@ def compare_files(before: dict[str, FileEntry], after: dict[str, FileEntry]) -> 
         if reason is None and not _valid_path(path):
             reason = "unsupported_path"
         if reason is None and any(not entry.regular for entry in entries):
-            reason = "unsupported_file_type"
+            reason = (
+                "symlink_change" if all(entry.regular or entry.mode == "120000" for entry in entries)
+                else "unsupported_file_type"
+            )
         if reason is None and old is not None and new is not None and old.data == new.data:
             reason = "mode_change"
         if reason:
@@ -371,4 +507,13 @@ def compare_files(before: dict[str, FileEntry], after: dict[str, FileEntry]) -> 
         if new is not None and new.data is not None:
             new_text[path] = new.data
     changes.extend(_text_changes(old_text, new_text))
-    return sorted(changes, key=lambda change: change.head_path or change.base_path or "")
+    with_modes = []
+    for change in changes:
+        old = before[change.base_path] if change.base_path is not None else None
+        new = after[change.head_path] if change.head_path is not None else None
+        with_modes.append(replace(
+            change,
+            base_mode=old.mode if old and old.mode != "unknown" else None,
+            head_mode=new.mode if new and new.mode != "unknown" else None,
+        ))
+    return sorted(with_modes, key=lambda change: change.head_path or change.base_path or "")
